@@ -11,11 +11,14 @@ import sqlite3
 import pytest
 
 from realty_scraper import pipeline
+from realty_scraper.browser import find_chrome
 from realty_scraper.config import Config
 
 from .fakeavito import SEARCH_PATH, FakeAvito, listing
 
-pytestmark = pytest.mark.skipif(not (shutil.which("google-chrome") or os.environ.get("REALTY_TEST_CHROMIUM")),
+# A standard Windows installation of Chrome is usually outside PATH.
+chrome = find_chrome() if os.name == "nt" else shutil.which("google-chrome")
+pytestmark = pytest.mark.skipif(not (chrome or os.environ.get("REALTY_TEST_CHROMIUM")),
                                 reason="нужен Chrome для Playwright")
 
 

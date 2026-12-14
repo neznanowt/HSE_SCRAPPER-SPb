@@ -7,7 +7,7 @@ config.local.*
 seller_salt.txt
 browser_profile*/
 .code-backups/
-.code-update-*/
+.code-update-*
 data/
 data_project/
 *.sqlite*
