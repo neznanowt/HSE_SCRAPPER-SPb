@@ -124,4 +124,20 @@ def test_write_failure_restores_old_files_and_removes_new_ones(tmp_path, monkeyp
     assert (root / "README.md").read_bytes() == b"Old manual"
     assert not (root / "СТАРТ.txt").exists()
     assert not (root / "windows/setup.bat").exists()
-    assert not list(root.glob(".code-update-*"))
+    assert not list(root.rglob(".code-update-*"))
+
+
+def test_replacements_inherit_the_destination_directory(tmp_path, monkeypatch):
+    root = _installation(tmp_path)
+    replace = local_setup.os.replace
+    targets = []
+
+    def check_sibling(src, dst):
+        assert src.parent == dst.parent
+        targets.append(dst)
+        replace(src, dst)
+
+    monkeypatch.setattr(local_setup.os, "replace", check_sibling)
+    local_setup.run_update(root, _archive(tmp_path))
+    assert targets[-1] == root / "windows/run.bat"
+    assert not list(root.rglob(".code-update-*"))

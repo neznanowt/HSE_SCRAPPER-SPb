@@ -197,8 +197,23 @@ def _read_release(data: bytes) -> dict[Path, bytes]:
     return files
 
 
+def _replace_file(dest: Path, content: bytes) -> None:
+    """Write a complete sibling file before making it visible at the destination."""
+    # On Windows a private temporary directory can give its restrictive ACL to moved files.
+    # A sibling inherits the installation folder's permissions and stays on the same volume.
+    tmp = tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".code-update-", delete=False)
+    pending = Path(tmp.name)
+    try:
+        with tmp:
+            tmp.write(content)
+        os.replace(pending, dest)
+    except BaseException:
+        pending.unlink(missing_ok=True)
+        raise
+
+
 def _install_release(root: Path, files: dict[Path, bytes]) -> str:
-    """Stage complete files on the destination volume and restore replacements on write errors."""
+    """Replace files individually and restore prior contents on write errors."""
     root = root.resolve()
     changed = {}
     previous = {}
@@ -224,33 +239,27 @@ def _install_release(root: Path, files: dict[Path, bytes]) -> str:
             old.writestr(rel.as_posix(), content)
 
     applied = []
-    with tempfile.TemporaryDirectory(dir=root, prefix=".code-update-") as tmp:
-        stage = Path(tmp)
-        for rel, content in changed.items():
-            (stage / rel).parent.mkdir(parents=True, exist_ok=True)
-            (stage / rel).write_bytes(content)
-        try:
-            # Switch the menu last. cmd.exe has already read its entire update block.
-            for rel in sorted(changed, key=lambda p: p.as_posix() == "windows/run.bat"):
-                dest = root / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(stage / rel, dest)
-                applied.append(rel)
-        except OSError as exc:
-            failed = []
-            for rel in reversed(applied):
-                try:
-                    if rel in previous:
-                        (stage / rel).write_bytes(previous[rel])
-                        os.replace(stage / rel, root / rel)
-                    else:
-                        (root / rel).unlink(missing_ok=True)
-                except OSError:
-                    failed.append(str(rel))
-            if failed:
-                raise RuntimeError(f"Не удалось восстановить {', '.join(failed)}. Копия кода — {backup}") from exc
-            raise RuntimeError("Обновление отменено. Прежний код сохранён. Закройте редакторы файлов "
-                               "и проверьте права на запись.") from exc
+    try:
+        # Switch the menu last. cmd.exe has already read its entire update block.
+        for rel in sorted(changed, key=lambda p: p.as_posix() == "windows/run.bat"):
+            dest = root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            _replace_file(dest, changed[rel])
+            applied.append(rel)
+    except OSError as exc:
+        failed = []
+        for rel in reversed(applied):
+            try:
+                if rel in previous:
+                    _replace_file(root / rel, previous[rel])
+                else:
+                    (root / rel).unlink(missing_ok=True)
+            except OSError:
+                failed.append(str(rel))
+        if failed:
+            raise RuntimeError(f"Не удалось восстановить {', '.join(failed)}. Копия кода — {backup}") from exc
+        raise RuntimeError("Обновление отменено. Прежний код сохранён. Закройте редакторы файлов "
+                           "и проверьте права на запись.") from exc
 
     follow_up = ("Откройте windows\\setup.bat для установки новых зависимостей."
                  if Path("requirements.txt") in changed else "Заново откройте windows\\run.bat.")
