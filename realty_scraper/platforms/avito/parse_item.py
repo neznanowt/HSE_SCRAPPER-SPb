@@ -1,18 +1,4 @@
-"""Разбор карточки квартиры на Авито.
-
-Основной источник (проверено 11.11.2026) — встроенный JSON:
-    window.__staticRouterHydrationData = JSON.parse("...")
-    loaderData["catalog-or-main-or-item"].buyerItem
-        .item            id, title, price, description, geo{address, coords, references},
-                         imageUrls[{"640x480": url, "1280x960": url, ...}], houseParams, flags,
-                         sortFormatedDate, finishTime, userId, shop, realtyLayoutUrls
-        .paramsDto.items [{title: "Ремонт", description: "косметический", attributeId}]
-        .seller.labels.nominative   "Частное лицо" / "Агентство" / ...
-        .isCompany, .houseId, .addressId, .viewStat{totalViews, todayViews},
-        .priceHistory{recordsCount, hasIncreased, isNew}, .closedItem, .closedItemStatus
-
-Если JSON не найден, работает запасной разбор по data-marker в HTML (беднее: фото могут быть неполными).
-"""
+"""Read buyerItem from Avito hydration data. The HTML fallback may contain only part of the gallery."""
 
 from __future__ import annotations
 
@@ -21,19 +7,19 @@ import re
 from collections import deque
 from datetime import datetime
 
-from bs4 import BeautifulSoup
-
 from ...models import ParsedItem, ParseError, PhotoRef
 from ...utils import (
     MSK, clean_text, iso, parse_distance_m, parse_float, parse_floor, parse_int, parse_ru_date,
     parse_walk_minutes, seller_key,
 )
+from ..html import document, first, text, visible_text
 from .urls import absolute, id_from_url
 
-PARSER_VERSION = "avito-item-2026.11.1"
+PARSER_VERSION = "avito-item-2026.12.1"
 HYDRATION_MARK = "window.__staticRouterHydrationData"
+_ASSIGNMENT = re.compile(re.escape(HYDRATION_MARK) + r"\s*=\s*(?:(JSON\.parse)\s*\(\s*)?")
 
-# Заголовок параметра (в нижнем регистре) -> поле. Точное совпадение.
+# Match full normalized field labels to avoid confusing similar room and building attributes.
 APT_EXACT = {
     "количество комнат": "rooms_raw",
     "общая площадь": "area_total",
@@ -60,29 +46,23 @@ PREFIX = [("балкон", "balcony"), ("лоджи", "balcony"), ("серия",
 CLOSED_PHRASES = ("снято с публикации", "объявление снято", "срок размещения истёк", "объявление не посмотреть")
 
 
-# ---------- извлечение JSON ----------
-
 def extract_hydration(html: str) -> dict | None:
-    i = html.find(HYDRATION_MARK)
-    if i < 0:
-        return None
-    j = html.find("</script>", i)
-    chunk = html[i: j if j > 0 else None]
-    try:
-        a = chunk.find("JSON.parse(")
-        if a >= 0:
-            b = chunk.rfind('")')
-            if b < a:
-                return None
-            return json.loads(json.loads(chunk[a + len("JSON.parse("): b + 1]))
-        eq = chunk.find("=")
-        return json.loads(chunk[eq + 1:].strip().rstrip(";"))
-    except (ValueError, TypeError):
-        return None
+    # Decode one JSON value at the marker. The script may contain other JSON.parse calls.
+    decoder = json.JSONDecoder()
+    for match in _ASSIGNMENT.finditer(html):
+        try:
+            data, _ = decoder.raw_decode(html, match.end())
+            if match[1]:
+                data = json.loads(data)
+        except (ValueError, TypeError, RecursionError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
 
 
 def find_key(obj, key: str, max_depth: int = 6):
-    """Первое значение ключа key при обходе в ширину (имена маршрутов у Авито меняются)."""
+    """Find the shallowest matching key when route names change."""
     queue = deque([(obj, 0)])
     while queue:
         node, depth = queue.popleft()
@@ -108,7 +88,7 @@ def dig(obj, *path):
 
 
 def iter_params(node):
-    """Пары (заголовок, значение) из paramsDto / houseParams любой вложенности."""
+    """Yield label and value pairs from nested apartment and building parameters."""
     if isinstance(node, dict):
         t, d = node.get("title"), node.get("description")
         if isinstance(t, str) and d is not None and not isinstance(d, (dict, list)):
@@ -121,8 +101,6 @@ def iter_params(node):
         for x in node:
             yield from iter_params(x)
 
-
-# ---------- нормализация полей ----------
 
 def _map_params(pairs, exact: dict) -> tuple[dict, dict]:
     raw, mapped = {}, {}
@@ -161,7 +139,7 @@ def _normalize(L: dict, apt: dict, house: dict, title: str | None):
     L["rooms"], L["is_studio"], L["is_free_layout"] = rooms, studio, free
     for f in ("area_total", "area_living", "area_kitchen", "ceiling_height"):
         L[f] = parse_float(apt.get(f))
-    if L["ceiling_height"] and L["ceiling_height"] > 10:  # «270 см» и подобное
+    if L["ceiling_height"] and L["ceiling_height"] > 10:  # Some listings specify ceiling height in centimetres.
         L["ceiling_height"] = L["ceiling_height"] / 100
     floor, floors_total = parse_floor(apt.get("floor_raw"))
     if floor is None and title:
@@ -173,14 +151,18 @@ def _normalize(L: dict, apt: dict, house: dict, title: str | None):
     L["house_type"] = house.get("house_type")
     L["build_year"] = parse_int(house.get("build_year"))
     L["house_series"] = house.get("house_series") or apt.get("house_series")
-    L["passenger_lifts"] = parse_int(house.get("passenger_lifts"))
-    L["freight_lifts"] = parse_int(house.get("freight_lifts"))
-    if L.get("area_total") is None and title:  # «2-к. квартира, 50,4 м², 1/9 эт.»
+    for field in ("passenger_lifts", "freight_lifts"):
+        raw = house.get(field)
+        L[field] = 0 if raw and raw.casefold() == "нет" else parse_int(raw)
+    if L.get("area_total") is None and title:
         m = re.search(r"([\d.,]+)\s*м²", title)
         L["area_total"] = parse_float(m.group(1)) if m else None
 
 
 def _metro(L: dict, refs: list[dict]):
+    districts = [r for r in refs if (r.get("name") or "").casefold().startswith("р-н ")]
+    L["district"] = districts[0]["name"][4:].strip() if districts else None
+    refs = [r for r in refs if r not in districts]
     L["metro_json"] = refs or None
     if refs:
         first = refs[0]
@@ -212,7 +194,7 @@ def _pick_size(urls: dict, preferred: list[str]) -> tuple[str | None, str | None
     for size in preferred:
         if urls.get(size):
             return urls[size], largest
-    # нет нужного размера — берём наименьший не меньше 384 px по длинной стороне, иначе наибольший
+    # Prefer the smallest image that meets the target size, or the largest available.
     for k, v in by_size:
         m = re.match(r"(\d+)x(\d+)", k)
         if m and max(int(m.group(1)), int(m.group(2))) >= 384:
@@ -241,13 +223,14 @@ def _base_listing() -> dict:
     return {"parser_version": PARSER_VERSION}
 
 
-# ---------- основной разбор ----------
-
 def parse_item_page(html: str, fetched_at: datetime, base_url: str, salt: str = "",
                     image_sizes: list[str] | None = None) -> ParsedItem:
     image_sizes = image_sizes or ["640x480", "1280x960"]
     data = extract_hydration(html)
-    bi = find_key(data, "buyerItem") if data else None
+    # Try the known route before searching every branch of the hydration tree.
+    bi = dig(data, "loaderData", "catalog-or-main-or-item", "buyerItem")
+    if data and (not isinstance(bi, dict) or not isinstance(bi.get("item"), dict)):
+        bi = find_key(data, "buyerItem")
     if isinstance(bi, dict) and isinstance(bi.get("item"), dict):
         return _from_hydration(bi, fetched_at, base_url, salt, image_sizes)
     if 'data-marker="item-view/' in html:
@@ -323,36 +306,32 @@ def _from_hydration(bi: dict, fetched_at: datetime, base_url: str, salt: str, si
 
 
 def _from_dom(html: str, fetched_at: datetime, base_url: str) -> ParsedItem:
-    soup = BeautifulSoup(html, "lxml")
+    tree = document(html)
 
     def m(marker):
-        return soup.select_one(f'[data-marker="{marker}"]')
+        return tree.find(f'.//*[@data-marker="{marker}"]')
 
     L = _base_listing()
-    lid = None
-    node = m("item-view/item-id")
-    if node:
-        lid = str(parse_int(node.get_text()) or "") or None
+    lid = str(parse_int(text(m("item-view/item-id"))) or "") or None
     mapw = m("item-map-wrapper")
     if not lid and mapw is not None:
         lid = mapw.get("data-item-id")
-    canon = soup.select_one('link[rel="canonical"]')
-    url = absolute(base_url, canon["href"]) if canon and canon.get("href") else None
+    canonical = tree.find('.//link[@rel="canonical"][@href]')
+    url = absolute(base_url, canonical.get("href")) if canonical is not None else None
     lid = lid or (id_from_url(url) if url else None)
     if not lid:
         raise ParseError("не удалось определить id объявления")
     L["listing_id"], L["url"] = lid, url
-    h1 = soup.select_one('[data-marker="item-view/title-info"] h1') or soup.find("h1")
-    title = clean_text(h1.get_text(" ")) if h1 else None
+    title = text(first(tree, './/*[@data-marker="item-view/title-info"]//h1', ".//h1"))
     L["title"] = title
-    price_node = m("item-view/item-price") or soup.select_one('[itemprop="price"]')
-    L["price"] = parse_int(price_node.get("content") or price_node.get_text(" ")) if price_node else None
+    price_node = first(tree, './/*[@data-marker="item-view/item-price"]', './/*[@itemprop="price"]')
+    L["price"] = parse_int(price_node.get("content") or text(price_node)) if price_node is not None else None
     d = m("item-view/item-description")
-    L["description"] = d.get_text("\n").strip() if d else None
+    L["description"] = "\n".join(d.itertext()).strip() if d is not None else None
 
     pairs = []
-    for li in soup.find_all("li"):
-        txt = clean_text(li.get_text(" "))
+    for li in tree.iter("li"):
+        txt = text(li)
         mm = re.match(r"^([^:]{2,40}):\s*(.+)$", txt or "")
         if mm:
             pairs.append((mm.group(1), mm.group(2)))
@@ -368,30 +347,30 @@ def _from_dom(html: str, fetched_at: datetime, base_url: str) -> ParsedItem:
     if mapw is not None:
         L["lat"] = parse_float(mapw.get("data-map-lat"))
         L["lon"] = parse_float(mapw.get("data-map-lon"))
-    addr = soup.select_one('[itemprop="address"]')
-    L["address"] = clean_text(addr.get_text(" ")) if addr else None
+    addr = tree.find('.//*[@itemprop="address"]')
+    L["address"] = text(addr)
     _metro(L, [])
     tv, td = m("item-view/total-views"), m("item-view/today-views")
-    L["views_total"] = parse_int(tv.get_text()) if tv else None
-    L["views_today"] = parse_int(td.get_text()) if td else None
+    L["views_total"] = parse_int(text(tv))
+    L["views_today"] = parse_int(text(td))
     dn = m("item-view/item-date")
-    L["date_label"] = clean_text(dn.get_text(" ").lstrip(" ·")) if dn else None
+    L["date_label"] = clean_text((text(dn) or "").lstrip(" ·"))
     L["date_label_at"] = iso(parse_ru_date(L["date_label"], fetched_at))
     sl = m("seller-info/label")
-    L["seller_type"] = clean_text(sl.get_text(" ")) if sl else None
+    L["seller_type"] = text(sl)
     _flags(L, params_raw, title)
 
     photos: list[PhotoRef] = []
     gallery = m("item-view/main-gallery")
     if gallery is not None:
         seen = set()
-        for el in gallery.select("[data-url], img[src]"):
+        for el in gallery.xpath(".//*[@data-url] | .//img[@src]"):
             u = el.get("data-url") or el.get("src")
             if u and "img.avito.st" in u and u not in seen:
                 seen.add(u)
                 photos.append(PhotoRef(position=len(photos), url=u, url_large=u))
     L["photo_count"] = len(photos)
     L["layout_count"] = 0
-    low = soup.get_text(" ").lower()
+    low = visible_text(tree).lower()
     closed = any(p in low for p in CLOSED_PHRASES)
     return ParsedItem(listing=L, photos=photos, status="closed" if closed else "active", source="dom")

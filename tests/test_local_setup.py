@@ -1,6 +1,7 @@
 import sqlite3
 import zipfile
 
+import pytest
 import yaml
 
 from realty_scraper import db, local_setup
@@ -12,7 +13,7 @@ def test_setup_wizard_finds_drive_and_writes_config(tmp_path, monkeypatch):
     drive.mkdir(parents=True)
     monkeypatch.setattr(local_setup, "find_drive_roots", lambda: [drive])
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
-    # на Drive уже лежит база от пробного запуска в Colab
+    # Seed a new local database from an existing shared snapshot.
     shared = drive / "Scraper_avito" / "data" / "realty.sqlite"
     con = db.connect(shared)
     con.execute("INSERT INTO listings(platform, listing_id) VALUES ('avito', '1')")
@@ -20,43 +21,107 @@ def test_setup_wizard_finds_drive_and_writes_config(tmp_path, monkeypatch):
     con.close()
     (drive / "Scraper_avito" / "seller_salt.txt").write_text("team-salt")
 
-    cfg_path = local_setup.run_setup(tmp_path / "config.yaml", answers=[""])  # Enter — папка по умолчанию
+    cfg_path = local_setup.run_setup(tmp_path / "config.yaml", answers=[""])
     raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     assert raw["browser"]["mode"] == "connect"
-    assert raw["seller_hash_salt"] == "team-salt"  # соль та же, что у команды в Colab
+    assert raw["seller_hash_salt"] == "team-salt"
     cfg = load_config(cfg_path)
     assert cfg.data_path == drive / "Scraper_avito" / "data"
     assert cfg.db_path == tmp_path / "appdata" / "AvitoScraper" / "realty.sqlite"
     assert cfg.db_copy_path == shared
     assert sqlite3.connect(cfg.db_path).execute("SELECT COUNT(*) FROM listings").fetchone()[0] == 1
 
-    # повторный запуск мастера не затирает настройки без согласия
+    # Declining a second setup must leave hand-edited settings intact.
     cfg_path.write_text(cfg_path.read_text(encoding="utf-8") + "# моя правка\n", encoding="utf-8")
     local_setup.run_setup(cfg_path, answers=["n"])
     assert "# моя правка" in cfg_path.read_text(encoding="utf-8")
 
 
-def test_update_from_github_zip_keeps_settings_and_data(tmp_path):
+def _archive(tmp_path, overrides=None, omit=()):
+    files = {path: b"" for path in local_setup.REQUIRED_FILES}
+    files.update({
+        "realty_scraper/__init__.py": b"version = 2\n",
+        "windows/run.bat": b"@echo off\n",
+        "README.md": b"New manual",
+        "СТАРТ.txt": b"Start here",
+        "config.yaml": b"unexpected",
+        "data/realty.sqlite": b"unexpected",
+        "data/photos/example.jpg": b"unexpected",
+        ".venv/example": b"unexpected",
+        "realty_scraper/config.yaml": b"unexpected",
+        "tests/skip.py": b"unexpected",
+        "realty_scraper/notebook.py": b"unexpected",
+        "windows/old.bat": b"unexpected",
+    })
+    files.update(overrides or {})
+    path = tmp_path / "main.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, content in files.items():
+            if name not in omit:
+                archive.writestr("avito-scrapper-hse-main/" + name, content)
+    return path.as_uri()
+
+
+def _installation(tmp_path):
     root = tmp_path / "project"
-    (root / "realty_scraper").mkdir(parents=True)
-    (root / "realty_scraper" / "__init__.py").write_text("old")
-    (root / "README.md").write_text("old readme")
-    (root / "config.yaml").write_text("my: settings")
-    (root / ".venv").mkdir()
-    (root / ".venv" / "marker").write_text("venv")
-    (root / "data").mkdir()
-    (root / "data" / "realty.sqlite").write_text("db")
+    for name in ("realty_scraper", ".venv", "data"):
+        (root / name).mkdir(parents=True)
+    (root / "realty_scraper/__init__.py").write_bytes(b"version = 1\n")
+    (root / "README.md").write_bytes(b"Old manual")
+    (root / "config.yaml").write_bytes(b"local settings")
+    (root / ".venv/example").write_bytes(b"environment")
+    (root / "data/realty.sqlite").write_bytes(b"local database")
+    return root
 
-    archive = tmp_path / "main.zip"
-    with zipfile.ZipFile(archive, "w") as z:  # так устроен архив, который отдаёт GitHub
-        z.writestr("avito-scrapper-hse-main/realty_scraper/__init__.py", "new")
-        z.writestr("avito-scrapper-hse-main/README.md", "new readme")
-        z.writestr("avito-scrapper-hse-main/windows/run.bat", "@echo off\r\n")
 
-    msg = local_setup.run_update(root, zip_url=archive.as_uri())
-    assert "обновлён" in msg
-    assert (root / "realty_scraper" / "__init__.py").read_text() == "new"
-    assert (root / "README.md").read_text() == "new readme"
-    assert (root / "windows" / "run.bat").exists()
-    assert (root / "config.yaml").read_text() == "my: settings"
-    assert (root / ".venv" / "marker").exists() and (root / "data" / "realty.sqlite").exists()
+def test_update_from_github_zip_keeps_settings_and_data(tmp_path):
+    root = _installation(tmp_path)
+    url = _archive(tmp_path)
+    assert "обновлён" in local_setup.run_update(root, url)
+    assert (root / "realty_scraper/__init__.py").read_bytes() == b"version = 2\n"
+    assert (root / "windows/run.bat").read_bytes() == b"@echo off\r\n"
+    assert (root / "СТАРТ.txt").read_bytes() == b"Start here"
+    assert (root / "README.md").read_bytes() == b"New manual"
+    assert (root / "config.yaml").read_bytes() == b"local settings"
+    assert (root / ".venv/example").read_bytes() == b"environment"
+    assert (root / "data/realty.sqlite").read_bytes() == b"local database"
+    for file in ("data/photos", "realty_scraper/config.yaml", "realty_scraper/notebook.py", "tests", "windows/old.bat"):
+        assert not (root / file).exists()
+    assert "совпадают" in local_setup.run_update(root, url)
+    backup, = (root / ".code-backups").glob("*.zip")
+    with zipfile.ZipFile(backup) as old:
+        assert set(old.namelist()) == {"README.md", "realty_scraper/__init__.py"}
+        assert old.read("README.md") == b"Old manual"
+
+
+@pytest.mark.parametrize("overrides, omit", [
+    ({"realty_scraper/../config.yaml": b"wrong"}, ()),
+    ({"realty_scraper/cli.py": b"syntax error !"}, ()),
+    ({}, ("windows/run.bat",)),
+])
+def test_bad_archive_never_changes_installation(tmp_path, overrides, omit):
+    root = _installation(tmp_path)
+    with pytest.raises(RuntimeError):
+        local_setup.run_update(root, _archive(tmp_path, overrides, omit))
+    assert (root / "realty_scraper/__init__.py").read_bytes() == b"version = 1\n"
+    assert (root / "config.yaml").read_bytes() == b"local settings"
+    assert not (root / ".code-backups").exists()
+
+
+def test_write_failure_restores_old_files_and_removes_new_ones(tmp_path, monkeypatch):
+    root = _installation(tmp_path)
+    replace = local_setup.os.replace
+
+    def fail_on_menu(src, dst):
+        if dst == root / "windows/run.bat":
+            raise PermissionError("locked")
+        replace(src, dst)
+
+    monkeypatch.setattr(local_setup.os, "replace", fail_on_menu)
+    with pytest.raises(RuntimeError, match="отменено"):
+        local_setup.run_update(root, _archive(tmp_path))
+    assert (root / "realty_scraper/__init__.py").read_bytes() == b"version = 1\n"
+    assert (root / "README.md").read_bytes() == b"Old manual"
+    assert not (root / "СТАРТ.txt").exists()
+    assert not (root / "windows/setup.bat").exists()
+    assert not list(root.glob(".code-update-*"))

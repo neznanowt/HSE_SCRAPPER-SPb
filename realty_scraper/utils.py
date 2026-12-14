@@ -1,4 +1,4 @@
-"""Общие утилиты: разбор русских чисел и дат, время по Москве, блокировка запуска."""
+"""Parse Russian listing values and coordinate local access to the database."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def iso(dt: datetime | None) -> str | None:
 
 
 def clean_text(s) -> str | None:
-    """Схлопывает пробелы (включая неразрывные и узкие) и обрезает края."""
+    """Normalize ordinary and non-breaking spaces."""
     if s is None:
         return None
     s = _SPACES.sub(" ", str(s)).strip()
@@ -38,7 +38,7 @@ def clean_text(s) -> str | None:
 
 
 def parse_float(s) -> float | None:
-    """'50,4 м²' -> 50.4; '23 500 000 ₽' -> 23500000.0. Берёт первое число в строке."""
+    """Read the first number, allowing decimal commas and grouped thousands."""
     if s is None:
         return None
     if isinstance(s, bool):
@@ -61,7 +61,7 @@ def parse_int(s) -> int | None:
 
 
 def parse_floor(s) -> tuple[int | None, int | None]:
-    """'1 из 7' -> (1, 7)."""
+    """Extract the apartment floor and the total floor count."""
     if not s:
         return None, None
     m = re.search(r"(-?\d+)\s*из\s*(\d+)", str(s))
@@ -71,7 +71,7 @@ def parse_floor(s) -> tuple[int | None, int | None]:
 
 
 def parse_walk_minutes(s) -> tuple[int | None, int | None]:
-    """'6–10 мин.' -> (6, 10); 'до 5 мин.' -> (0, 5); 'от 31 мин.' -> (31, None)."""
+    """Return lower and upper walking-time bounds, allowing either end to be open."""
     if not s:
         return None, None
     low = str(s).lower()
@@ -88,7 +88,7 @@ def parse_walk_minutes(s) -> tuple[int | None, int | None]:
 
 
 def parse_distance_m(s) -> int | None:
-    """' 500 м' -> 500; ' 1,6 км' -> 1600."""
+    """Normalize distances to metres."""
     v = parse_float(s)
     if v is None:
         return None
@@ -98,7 +98,7 @@ def parse_distance_m(s) -> int | None:
 
 
 def parse_ru_date(label: str | None, now: datetime) -> datetime | None:
-    """Разбирает подписи Авито: 'сегодня в 14:04', 'вчера в 9:15', '3 ноября в 12:00', '3 ноября 2025'."""
+    """Resolve relative date labels against the fetch time in Moscow."""
     s = clean_text(label)
     if not s:
         return None
@@ -127,7 +127,7 @@ def parse_ru_date(label: str | None, now: datetime) -> datetime | None:
 
 
 def seller_key(salt: str, platform: str, user_id) -> str | None:
-    """Псевдоним продавца: позволяет группировать объявления одного продавца, не храня его ID."""
+    """Derive a stable seller pseudonym scoped to the project salt."""
     if user_id in (None, "", 0):
         return None
     return hashlib.sha256(f"{salt}:{platform}:{user_id}".encode()).hexdigest()[:16]
@@ -138,7 +138,7 @@ def short_hash(s: str, n: int = 8) -> str:
 
 
 class RunLock:
-    """Не даёт запустить два сбора одновременно (например, ручной и по расписанию)."""
+    """Prevent two collectors from writing to the same database concurrently."""
 
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -146,13 +146,31 @@ class RunLock:
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            import msvcrt
+
+            # Windows releases the byte lock and removes the temporary marker on process exit.
+            try:
+                self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_TEMPORARY | os.O_BINARY)
+                msvcrt.locking(self.fd, msvcrt.LK_NBLCK, 1)
+                os.ftruncate(self.fd, 0)
+                os.write(self.fd, str(os.getpid()).encode())
+            except OSError as exc:
+                if self.fd is not None:
+                    os.close(self.fd)
+                    self.fd = None
+                if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (32, 33):
+                    raise RuntimeError("Возможно, сбор уже идёт в другом окне. Дождитесь его окончания. "
+                                       f"Если других запусков нет, проверьте права на запись в {self.path.parent}") from exc
+                raise
+            return self
         try:
             self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
             pid = self._read_pid()
             if pid and _pid_alive(pid):
-                raise RuntimeError(f"Уже идёт другой запуск (pid {pid}). Файл блокировки: {self.path}") from None
-            self.path.unlink(missing_ok=True)  # осталась от упавшего процесса
+                raise RuntimeError(f"Уже идёт другой запуск (PID {pid}). Дождитесь его окончания.") from None
+            self.path.unlink(missing_ok=True)  # The previous process exited without removing its marker.
             self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         os.write(self.fd, str(os.getpid()).encode())
         return self
@@ -160,7 +178,9 @@ class RunLock:
     def __exit__(self, *exc):
         if self.fd is not None:
             os.close(self.fd)
-            self.path.unlink(missing_ok=True)
+            self.fd = None
+            if os.name != "nt":
+                self.path.unlink(missing_ok=True)
 
     def _read_pid(self) -> int | None:
         try:

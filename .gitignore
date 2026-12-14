@@ -1,6 +1,43 @@
-data/
-config.yaml
+# Local installation and private state
 .venv/
+.env
+.env.*
+config.yaml
+config.local.*
+seller_salt.txt
+browser_profile*/
+.code-backups/
+.code-update-*/
+data/
+data_project/
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.lock
+*.log
+
+# Collection outputs
+photos/
+reports/
+raw/
+debug/
+export/
+backup/
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.avif
+*.csv
+*.xlsx
+*.zip
+*.html.gz
+
+# Python and editor caches
 __pycache__/
-*.pyc
+*.py[cod]
 .pytest_cache/
+.ipynb_checkpoints/
+.vscode/
+.idea/

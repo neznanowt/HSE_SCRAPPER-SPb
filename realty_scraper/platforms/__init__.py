@@ -1,1 +1,3 @@
-"""Адаптеры площадок. Каждый приводит данные к общей схеме listings/photos/observations."""
+"""List supported platforms without importing browser dependencies."""
+
+PLATFORMS = ("avito", "cian", "domclick")

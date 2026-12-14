@@ -1,4 +1,4 @@
-"""SQLite: схема и операции записи. Колонки добавляются автоматически при обновлении кода."""
+"""Persist listings, daily observations and collection checkpoints in SQLite."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from pathlib import Path
 from .models import ParsedItem, SearchCard
 from .utils import iso
 
-# Порядок колонок = порядок в кодбуке (CODEBOOK.md).
 LISTING_COLUMNS: list[tuple[str, str]] = [
     ("platform", "TEXT NOT NULL"),
     ("listing_id", "TEXT NOT NULL"),
@@ -51,6 +50,7 @@ LISTING_COLUMNS: list[tuple[str, str]] = [
     ("passenger_lifts", "INTEGER"),
     ("freight_lifts", "INTEGER"),
     ("address", "TEXT"),
+    ("district", "TEXT"),
     ("lat", "REAL"),
     ("lon", "REAL"),
     ("house_id", "TEXT"),
@@ -84,7 +84,7 @@ LISTING_COLUMNS: list[tuple[str, str]] = [
     ("house_params_json", "TEXT"),
 ]
 LISTING_COLUMN_NAMES = [c for c, _ in LISTING_COLUMNS]
-# Поля, которые приходят из разбора карточки (остальные ведёт сам сборщик).
+# Only these fields may be replaced by details from a listing page.
 _ITEM_FIELDS = [
     c for c in LISTING_COLUMN_NAMES
     if c not in {"platform", "listing_id", "first_seen_at", "last_seen_at", "missing_since", "status_checked_at"}
@@ -167,7 +167,33 @@ CREATE TABLE IF NOT EXISTS search_slices (
     cards_seen INTEGER,
     complete INTEGER
 );
+CREATE TABLE IF NOT EXISTS catalog_scans (
+    platform TEXT PRIMARY KEY, start_url TEXT NOT NULL, next_url TEXT,
+    next_page INTEGER NOT NULL DEFAULT 1, position INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS catalog_pages (
+    platform TEXT NOT NULL, url TEXT NOT NULL, signature TEXT NOT NULL,
+    PRIMARY KEY (platform, url), UNIQUE (platform, signature)
+);
+CREATE TABLE IF NOT EXISTS avito_search_checkpoint (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    settings TEXT NOT NULL,
+    pages_json TEXT NOT NULL
+);
+-- Keep pages_json readable until the first successful migration to per-page checkpoints.
+CREATE TABLE IF NOT EXISTS avito_search_pages (
+    price_min INTEGER NOT NULL, price_max INTEGER NOT NULL, page INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (price_min, price_max, page)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS collection_progress (
+    platform TEXT PRIMARY KEY,
+    stage TEXT NOT NULL CHECK (stage IN ('search', 'items', 'photos'))
+);
 CREATE INDEX IF NOT EXISTS ix_listings_status ON listings(platform, status, last_parsed_at);
+-- A successful parse removes the listing from this partial index.
+CREATE INDEX IF NOT EXISTS ix_listings_new ON listings(platform, first_seen_at DESC)
+    WHERE status='active' AND last_parsed_at IS NULL;
 CREATE INDEX IF NOT EXISTS ix_listings_house ON listings(house_id);
 CREATE INDEX IF NOT EXISTS ix_photos_pending ON photos(platform, downloaded_at, is_current);
 CREATE INDEX IF NOT EXISTS ix_photos_phash ON photos(phash);
@@ -190,9 +216,25 @@ def connect(path: Path) -> sqlite3.Connection:
     return con
 
 
+def clear_avito_search(con: sqlite3.Connection):
+    """Clear saved pages in the same transaction as the stage transition."""
+    con.execute("DELETE FROM avito_search_pages")
+    con.execute("DELETE FROM avito_search_checkpoint WHERE id=1")
+
+
+def read_only(path: Path) -> sqlite3.Connection:
+    """Open an existing database without creating one when a report path is wrong."""
+    if not path.is_file():
+        raise RuntimeError(f"Файл базы не найден — {path}. Проверьте путь в config.yaml. "
+                           "При первой установке для начала сбора выберите 1.")
+    con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=60)
+    con.row_factory = sqlite3.Row
+    con.execute("BEGIN")
+    return con
+
+
 def copy_db(src: Path, dst: Path):
-    """Согласованная копия базы (SQLite backup API работает, даже пока в базу пишет другой процесс).
-    Пишем во временный файл и подменяем — читатель на той стороне не увидит половину файла."""
+    """Publish a consistent SQLite snapshot by replacing the destination after the backup completes."""
     import os
 
     dst = Path(dst)
@@ -208,7 +250,7 @@ def copy_db(src: Path, dst: Path):
 
 
 def export_tables(db_path: Path, out_dir: Path) -> list[tuple[Path, int]]:
-    """listings.csv и photos.csv (только текущие фото). UTF-8 с BOM — Excel открывает без «кракозябр»."""
+    """Export listings and current media with a UTF-8 BOM for Excel."""
     import csv
 
     out_dir = Path(out_dir)
@@ -236,8 +278,6 @@ def _ensure_columns(con, table, columns):
             typ = typ.replace("NOT NULL", "")
             con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
 
-
-# ---------- запуски и ошибки ----------
 
 def start_run(con, mode: str, platform: str, started: datetime) -> int:
     cur = con.execute(
@@ -273,8 +313,6 @@ def log_slice(con, run_id, platform, pmin, pmax, total, pages, cards, complete):
     con.commit()
 
 
-# ---------- выдача ----------
-
 def upsert_search_card(con, platform: str, card: SearchCard, run_id: int, seen: datetime, position: int):
     ts = iso(seen)
     con.execute(
@@ -302,7 +340,7 @@ def upsert_search_card(con, platform: str, card: SearchCard, run_id: int, seen: 
 
 
 def mark_missing(con, platform: str, search_started: datetime, now: datetime) -> int:
-    """После ПОЛНОГО обхода выдачи: активные объявления, которых в ней не было, помечаются пропавшими."""
+    """Mark unseen listings as missing only after a complete search."""
     cur = con.execute(
         """UPDATE listings SET missing_since = COALESCE(missing_since, ?)
            WHERE platform=? AND status='active' AND (last_seen_at IS NULL OR last_seen_at < ?)""",
@@ -312,20 +350,20 @@ def mark_missing(con, platform: str, search_started: datetime, now: datetime) ->
     return cur.rowcount
 
 
-# ---------- карточки ----------
-
 def select_items(con, platform: str, mode: str, limit: int | None, now: datetime,
                  refresh_after_days: int = 30, run_id: int | None = None) -> list[sqlite3.Row]:
     lim = f" LIMIT {int(limit)}" if limit else ""
     if mode == "new":
+        # An active row stays eligible until a successful detail parse sets last_parsed_at.
         sql = """SELECT listing_id, url FROM listings
                  WHERE platform=? AND last_parsed_at IS NULL AND status='active'
                  ORDER BY first_seen_at DESC""" + lim
         return con.execute(sql, (platform,)).fetchall()
-    if mode == "run":  # объявления, увиденные в выдаче в этом запуске и ещё не разобранные
+    if mode in ("run", "run_all"):
+        unparsed = " AND l.last_parsed_at IS NULL" if mode == "run" else ""
         sql = """SELECT l.listing_id, l.url FROM listings l
                  JOIN observations o ON o.platform=l.platform AND o.listing_id=l.listing_id
-                 WHERE l.platform=? AND o.run_id=? AND o.source='search' AND l.last_parsed_at IS NULL
+                 WHERE l.platform=? AND o.run_id=? AND o.source='search'""" + unparsed + """
                  ORDER BY o.search_position""" + lim
         return con.execute(sql, (platform, run_id)).fetchall()
     if mode == "refresh":
@@ -335,7 +373,7 @@ def select_items(con, platform: str, mode: str, limit: int | None, now: datetime
                    AND last_parsed_at IS NOT NULL AND last_parsed_at < ?
                  ORDER BY last_parsed_at""" + lim
         return con.execute(sql, (platform, before)).fetchall()
-    if mode == "verify":  # пропали из выдачи — проверяем, сняты ли
+    if mode == "verify":
         recheck = iso(now - timedelta(days=7))
         sql = """SELECT listing_id, url FROM listings
                  WHERE platform=? AND status='active' AND missing_since IS NOT NULL
@@ -372,7 +410,7 @@ def upsert_item(con, platform: str, item: ParsedItem, run_id: int | None, parsed
         "WHERE platform=? AND listing_id=?",
         [L[c] for c in cols] + [ts, platform, lid],
     )
-    # фото: новые добавляем, исчезнувшие помечаем is_current=0
+    # Keep download history when a URL disappears or moves within the gallery.
     urls = []
     for ph in item.photos:
         urls.append(ph.url)
@@ -409,15 +447,21 @@ def set_status(con, platform: str, listing_id: str, status: str, now: datetime, 
     con.commit()
 
 
-# ---------- фото ----------
-
-def photos_pending(con, platform: str, limit: int | None, max_attempts: int):
+def photos_pending(con, platform: str, limit: int | None, max_attempts: int, listing_ids=None):
+    """Select current URLs by database state without scanning the filesystem."""
     lim = f" LIMIT {int(limit)}" if limit else ""
+    scope = ""
+    params = [platform, max_attempts]
+    if listing_ids is not None:
+        if not listing_ids:
+            return []
+        scope = " AND listing_id IN (" + ",".join("?" for _ in listing_ids) + ")"
+        params.extend(listing_ids)
     return con.execute(
         """SELECT rowid AS rid, listing_id, url, url_large, position, kind, attempts FROM photos
            WHERE platform=? AND downloaded_at IS NULL AND is_current=1 AND attempts < ?
-           ORDER BY listing_id, position""" + lim,
-        (platform, max_attempts),
+           """ + scope + " ORDER BY listing_id, position" + lim,
+        params,
     ).fetchall()
 
 

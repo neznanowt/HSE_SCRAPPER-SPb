@@ -1,3 +1,3 @@
-"""Сбор объявлений о продаже квартир (вторичный рынок СПб) для проекта оценки состояния ремонта."""
+"""Collect resale apartment listings in Saint Petersburg."""
 
-__version__ = "0.1.0"
+__version__ = "2.3.0"

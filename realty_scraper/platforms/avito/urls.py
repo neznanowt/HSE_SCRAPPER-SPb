@@ -22,7 +22,7 @@ def search_url(cfg: AvitoConfig, page: int = 1, pmin: int | None = None, pmax: i
 
 
 def strip_query(url: str) -> str:
-    """Убирает ?context=... — он меняется от показа к показу."""
+    """Remove tracking parameters that change between impressions."""
     p = urlsplit(url)
     return urlunsplit((p.scheme, p.netloc, p.path, "", ""))
 

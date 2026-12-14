@@ -1,8 +1,4 @@
-"""Скачивание фото: уменьшение до 384 px по длинной стороне, SHA-1 исходника и перцептивный хеш (pHash).
-
-pHash считается так же, как в библиотеке imagehash (DCT 32x32, левый верхний блок 8x8, порог — медиана),
-поэтому хеши совместимы с imagehash.hex_to_hash. Расстояние Хэмминга <= 6–8 обычно означает одно и то же фото.
-"""
+"""Store resized images and hashes for exact and perceptual comparison."""
 
 from __future__ import annotations
 
@@ -19,6 +15,7 @@ import requests
 from PIL import Image, ImageOps
 
 from . import db
+from .models import BlockedError, CollectionInterrupted
 from .config import Config
 from .utils import now_msk, short_hash
 
@@ -33,7 +30,7 @@ def _dct_matrix(n: int) -> np.ndarray:
     k = np.arange(n)[:, None]
     i = np.arange(n)[None, :]
     m = np.cos(np.pi * (2 * i + 1) * k / (2 * n))
-    return m  # масштаб не важен: сравниваем с медианой
+    return m  # Comparing coefficients with their median makes the scale factor irrelevant.
 
 
 def phash(img: Image.Image, hash_size: int = 8, highfreq_factor: int = 4) -> str:
@@ -73,16 +70,24 @@ def photo_path(cfg: Config, platform: str, listing_id: str, position: int, kind:
 
 
 def download_pending(con, cfg: Config, platform: str, run_id: int | None, limit: int | None = None,
-                     deadline: float | None = None, referer: str = "https://www.avito.ru/") -> dict:
+                     deadline: float | None = None, referer: str = "https://www.avito.ru/", listing_ids=None,
+                     *, stop_on_block: bool = False, cancel_event=None, stats: dict | None = None) -> dict:
     pc = cfg.photos
-    rows = db.photos_pending(con, platform, limit or pc.max_per_run, pc.max_attempts)
-    stats = {"pending": len(rows), "ok": 0, "failed": 0, "bytes": 0}
+    rows = db.photos_pending(con, platform, limit or pc.max_per_run, pc.max_attempts, listing_ids)
+    if stats is None:
+        stats = {}
+    stats.update(pending=len(rows), ok=0, failed=0, bytes=0)
     if not rows:
         return stats
-    log.info("Фото к скачиванию: %d", len(rows))
+    layouts = sum(row["kind"] == "layout" for row in rows)
+    log.info("%s — в очереди %d фото и %d планировок. Скачанные ссылки пропущены.",
+             platform, len(rows) - layouts, layouts)
     sess = requests.Session()
     sess.headers.update({"User-Agent": USER_AGENT, "Referer": referer, "Accept": "image/avif,image/webp,image/*,*/*"})
     for n, r in enumerate(rows, 1):
+        if cancel_event is not None and cancel_event.is_set():
+            sess.close()
+            raise CollectionInterrupted("Совместный сбор остановлен")
         if deadline is not None and time.monotonic() > deadline:
             stats["stopped_by_deadline"] = True
             break
@@ -91,6 +96,11 @@ def download_pending(con, cfg: Config, platform: str, run_id: int | None, limit:
             resp = sess.get(url, timeout=pc.timeout_s)
             if resp.status_code == 404 and r["url_large"] and r["url_large"] != url:
                 resp = sess.get(r["url_large"], timeout=pc.timeout_s)
+            if stop_on_block and resp.status_code in (401, 403, 429, 439):
+                message = f"Сервер изображений ограничил доступ (HTTP {resp.status_code})"
+                db.log_error(con, run_id, platform, "photo", url, "blocked", message, now_msk())
+                sess.close()
+                raise BlockedError(message)
             resp.raise_for_status()
             jpg, info = process_image(resp.content, pc.max_side, pc.jpeg_quality)
             path = photo_path(cfg, platform, r["listing_id"], r["position"], r["kind"], url)
@@ -101,14 +111,18 @@ def download_pending(con, cfg: Config, platform: str, run_id: int | None, limit:
             db.photo_ok(con, r["rid"], info, now_msk())
             stats["ok"] += 1
             stats["bytes"] += len(jpg)
-        except Exception as e:  # noqa: BLE001 — любая ошибка фото не должна останавливать сбор
+        except BlockedError:
+            raise
+        except Exception as e:  # noqa: BLE001
             db.photo_fail(con, r["rid"], f"{type(e).__name__}: {e}")
             stats["failed"] += 1
             if r["attempts"] + 1 >= pc.max_attempts:
                 db.log_error(con, run_id, platform, "photo", url, "photo_failed", str(e), now_msk())
+        con.commit()  # Release the SQLite writer lock before the next request or delay.
         if n % 50 == 0:
-            con.commit()
-            log.info("Фото: %d/%d (ошибок %d)", n, len(rows), stats["failed"])
+            log.info("%s — файлов обработано %d/%d, сохранено %d, ошибок %d",
+                     platform, n, len(rows), stats["ok"], stats["failed"])
         time.sleep(random.uniform(pc.delay_min_s, pc.delay_max_s))
     con.commit()
+    sess.close()
     return stats

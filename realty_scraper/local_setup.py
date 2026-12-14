@@ -1,9 +1,4 @@
-"""Настройка и обслуживание сборщика на компьютере участника (основной вариант — Windows + Chrome).
-
-python -m realty_scraper setup   — мастер настройки: находит папку Google Drive, пишет config.yaml
-python -m realty_scraper chrome  — открыть окно Chrome сборщика (например, чтобы войти на Авито)
-python -m realty_scraper update  — обновить код с GitHub (git pull или скачать архив)
-"""
+"""Install a local Windows collector or configure a shared database snapshot."""
 
 from __future__ import annotations
 
@@ -14,28 +9,64 @@ import sqlite3
 import string
 import subprocess
 import tempfile
+from datetime import datetime
 import urllib.request
 import zipfile
 from pathlib import Path
 
 import yaml
 
-from .config import BrowserConfig
-from .notebook import get_or_create_salt
+from .config import BrowserConfig, Config, get_or_create_salt, load_config
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PROJECT_FOLDER = "Scraper_avito"
 REPO_ZIP = "https://github.com/neznanowt/avito-scrapper-hse/archive/refs/heads/main.zip"
-# при обновлении из архива эти пути не трогаем: окружение, настройки, данные
-KEEP = {".venv", "config.yaml", "data", ".git"}
+WINDOWS_FILES = {"README.md", "СТАРТ.txt", "requirements.txt", "windows/run.bat", "windows/setup.bat"}
+REQUIRED_FILES = WINDOWS_FILES | {
+    "realty_scraper/__init__.py", "realty_scraper/__main__.py", "realty_scraper/cli.py",
+    "realty_scraper/local_setup.py", "realty_scraper/pipeline.py", "realty_scraper/diagnostics.py",
+    "realty_scraper/platforms/avito/crawler.py", "realty_scraper/platforms/domclick/parse.py",
+    "realty_scraper/platforms/cian/parse.py",
+}
+
+
+def setup_local(config_path: Path | None = None) -> Path:
+    """Set up the Windows installation without scanning drives or opening Chrome."""
+    from . import db
+    from .browser import find_chrome
+
+    custom = config_path or os.environ.get("REALTY_CONFIG")
+    path = Path(custom or PROJECT_ROOT / "config.yaml").resolve()
+    if path.exists() or (custom and not config_path):
+        # A missing explicit configuration must not silently switch the user to a new database.
+        cfg = load_config(path)
+        print(f"Использую прежние настройки из {path}")
+    else:
+        defaults = Config(base_dir=path.parent)
+        values = {
+            "data_dir": defaults.data_dir,
+            "seller_hash_salt": get_or_create_salt(defaults.data_path),
+            "browser": {"mode": "connect"},
+            "pacing": {"wait_for_operator": True},
+        }
+        # Create the database before the read-only menu actions become available.
+        db.connect(defaults.db_path).close()
+        with path.open("x", encoding="utf-8") as f:
+            yaml.safe_dump(values, f, allow_unicode=True, sort_keys=False)
+        cfg = load_config(path)
+        print(f"Создал настройки в {path}")
+    print(f"Рабочая база — {cfg.db_path}")
+    if cfg.browser.mode == "connect" and not (cfg.browser.chrome_path or find_chrome()):
+        print("Для сбора установите Google Chrome, затем снова откройте windows\\run.bat.")
+    return path
 
 
 def find_drive_roots() -> list[Path]:
-    """Корни «Мой диск» Google Drive для компьютера."""
+    """Find mounted Google Drive roots used by the optional setup wizard."""
     roots: list[Path] = []
     names = ("Мой диск", "My Drive")
     if os.name == "nt":
-        for letter in string.ascii_uppercase[2:]:  # с C:, без дисководов A: и B:
+        for letter in string.ascii_uppercase[2:]:
             for name in names:
                 p = Path(f"{letter}:\\") / name
                 try:
@@ -64,7 +95,7 @@ def _ask(prompt: str, default: str = "") -> str:
 
 
 def run_setup(config_path: Path | None = None, answers: list[str] | None = None) -> Path:
-    """Мастер настройки. answers — для тестов: ответы вместо ввода с клавиатуры."""
+    """Run the optional shared-folder wizard with interactive or scripted answers."""
     feed = iter(answers) if answers is not None else None
 
     def ask(prompt, default=""):
@@ -96,16 +127,16 @@ def run_setup(config_path: Path | None = None, answers: list[str] | None = None)
 
     cfg = {
         "data_dir": str(data_dir),
-        "db_file": str(local_db),  # база — на локальном диске, на Drive кладётся копия
+        "db_file": str(local_db),
         "db_copy_to": str(shared_db) if on_drive else None,
-        "seller_hash_salt": get_or_create_salt(project),  # общая соль команды лежит в папке проекта
+        "seller_hash_salt": get_or_create_salt(project),
         "browser": {"mode": "connect", "cdp_url": "http://127.0.0.1:9222"},
         "pacing": {"wait_for_operator": True},
     }
     config_path.write_text("# Создано командой `python -m realty_scraper setup`.\n"
                            + yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
-    # если на Drive уже есть база (например, от пробного запуска в Colab) — берём её за основу
+    # Seed a new local database from an existing shared snapshot only once.
     if shared_db.exists() and not local_db.exists():
         from .db import copy_db
         copy_db(shared_db, local_db)
@@ -115,7 +146,7 @@ def run_setup(config_path: Path | None = None, answers: list[str] | None = None)
     print(f"\nГотово. Настройки: {config_path}")
     print(f"  данные (фото, отчёты, журналы): {data_dir}")
     print(f"  база: {local_db}" + (f"\n  копия базы для команды: {shared_db}" if on_drive else ""))
-    print("Дальше: windows\\run.bat → пункт 1 (проверка).\n")
+    print("Для первого полного сбора откройте windows\\run.bat и выберите 1.\n")
     return config_path
 
 
@@ -130,30 +161,119 @@ def open_chrome(bcfg: BrowserConfig, url: str = "https://www.avito.ru/sankt-pete
           "Можно войти на Авито, если нужно. Окно можно свернуть, но не закрывать во время сбора.")
 
 
+def _read_release(data: bytes) -> dict[Path, bytes]:
+    """Validate a GitHub source archive in memory before changing the installation."""
+    files = {}
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        roots = {name.split("/")[0] for name in archive.namelist() if name}
+        if len(roots) != 1 or roots & {"", ".", ".."}:
+            raise RuntimeError("В архиве обновления отсутствует единая папка проекта.")
+        for member in archive.infolist():
+            if member.is_dir():
+                continue
+            parts = member.filename.split("/")[1:]
+            if not parts or any(p in {"", ".", ".."} or "\\" in p or ":" in p for p in parts):
+                raise RuntimeError("Некорректный путь в архиве обновления.")
+            name = "/".join(parts)
+            # Repository-only tools and examples do not belong in a portable installation.
+            module = (parts[0] == "realty_scraper" and name.endswith(".py")
+                      and all(p.isidentifier() for p in parts[1:-1]) and parts[-1][:-3].isidentifier()
+                      and name != "realty_scraper/notebook.py")
+            if name not in WINDOWS_FILES and not module:
+                continue
+            rel = Path(*parts)
+            if rel in files or member.file_size > 4 * 1024 * 1024:
+                raise RuntimeError(f"Недопустимый файл в архиве обновления — {rel}")
+            content = archive.read(member)
+            if module:
+                # Reject syntax incompatible with this installation without running downloaded code.
+                compile(content, str(rel), "exec")
+            if rel.suffix == ".bat":
+                content = content.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+            files[rel] = content
+    missing = REQUIRED_FILES - {p.as_posix() for p in files}
+    if missing:
+        raise RuntimeError("Архив неполный. Не хватает файлов — " + ", ".join(sorted(missing)))
+    return files
+
+
+def _install_release(root: Path, files: dict[Path, bytes]) -> str:
+    """Stage complete files on the destination volume and restore replacements on write errors."""
+    root = root.resolve()
+    changed = {}
+    previous = {}
+    for rel, content in files.items():
+        dest = root / rel
+        if dest.resolve() != dest or dest.is_symlink() or (dest.exists() and not dest.is_file()):
+            raise RuntimeError(f"Не удалось проверить путь обновления — {rel}")
+        before = dest.read_bytes() if dest.exists() else None
+        if before != content:
+            changed[rel] = content
+            if before is not None:
+                previous[rel] = before
+    if not changed:
+        return "Установлена актуальная версия. Файлы совпадают с GitHub."
+
+    folder = root / ".code-backups"
+    if folder.resolve() != folder:
+        raise RuntimeError("Папка резервных копий не должна быть ссылкой.")
+    folder.mkdir(exist_ok=True)
+    backup = folder / f"code_{datetime.now():%Y%m%d_%H%M%S_%f}.zip"
+    with zipfile.ZipFile(backup, "x", compression=zipfile.ZIP_DEFLATED) as old:
+        for rel, content in previous.items():
+            old.writestr(rel.as_posix(), content)
+
+    applied = []
+    with tempfile.TemporaryDirectory(dir=root, prefix=".code-update-") as tmp:
+        stage = Path(tmp)
+        for rel, content in changed.items():
+            (stage / rel).parent.mkdir(parents=True, exist_ok=True)
+            (stage / rel).write_bytes(content)
+        try:
+            # Switch the menu last. cmd.exe has already read its entire update block.
+            for rel in sorted(changed, key=lambda p: p.as_posix() == "windows/run.bat"):
+                dest = root / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(stage / rel, dest)
+                applied.append(rel)
+        except OSError as exc:
+            failed = []
+            for rel in reversed(applied):
+                try:
+                    if rel in previous:
+                        (stage / rel).write_bytes(previous[rel])
+                        os.replace(stage / rel, root / rel)
+                    else:
+                        (root / rel).unlink(missing_ok=True)
+                except OSError:
+                    failed.append(str(rel))
+            if failed:
+                raise RuntimeError(f"Не удалось восстановить {', '.join(failed)}. Копия кода — {backup}") from exc
+            raise RuntimeError("Обновление отменено. Прежний код сохранён. Закройте редакторы файлов "
+                               "и проверьте права на запись.") from exc
+
+    follow_up = ("Откройте windows\\setup.bat для установки новых зависимостей."
+                 if Path("requirements.txt") in changed else "Заново откройте windows\\run.bat.")
+    return f"Код обновлён из GitHub. Изменено файлов — {len(changed)}. Прежний код в {backup}.\n{follow_up}"
+
+
 def run_update(root: Path = PROJECT_ROOT, zip_url: str = REPO_ZIP) -> str:
-    """Обновляет код: git pull, если проект — клон git; иначе скачивает архив с GitHub и заменяет файлы кода."""
-    if (root / ".git").exists() and shutil.which("git"):
-        out = subprocess.run(["git", "-C", str(root), "pull", "--ff-only"], capture_output=True, text=True)
-        msg = (out.stdout + out.stderr).strip()
-        if out.returncode != 0:
-            raise RuntimeError(f"git pull не прошёл:\n{msg}")
-        return msg or "Код обновлён."
-    with urllib.request.urlopen(zip_url, timeout=60) as r:
-        data = r.read()
-    tmp = Path(tempfile.mkdtemp())
-    with zipfile.ZipFile(io.BytesIO(data)) as z:
-        z.extractall(tmp)
-    src = next(tmp.rglob("realty_scraper/__init__.py")).parent.parent
-    updated = 0
-    for item in src.iterdir():
-        if item.name in KEEP:
-            continue
-        dst = root / item.name
-        if dst.is_dir():
-            shutil.rmtree(dst)
-        elif dst.exists():
-            dst.unlink()
-        shutil.move(str(item), str(dst))
-        updated += 1
-    shutil.rmtree(tmp, ignore_errors=True)
-    return f"Код обновлён из GitHub ({updated} файлов и папок). Если менялся requirements.txt — запустите windows\\setup.bat."
+    """Fast-forward a Git checkout or install the Windows files from the main branch."""
+    if (root / ".git").exists():
+        if not shutil.which("git"):
+            raise RuntimeError("Для обновления этой копии репозитория установите Git.")
+        out = subprocess.run(["git", "-C", str(root), "pull", "--ff-only"], capture_output=True,
+                             text=True, encoding="utf-8", errors="replace")
+        if out.returncode:
+            raise RuntimeError("Git не смог обновить ветку. Проверьте подключение и локальные изменения.\n"
+                               + (out.stderr or out.stdout).strip())
+        return "Git завершил обновление. Заново откройте windows\\run.bat."
+
+    try:
+        with urllib.request.urlopen(zip_url, timeout=60) as response:
+            files = _read_release(response.read())
+    except (zipfile.BadZipFile, SyntaxError) as exc:
+        raise RuntimeError("Архив повреждён или несовместим с этой версией Python. Файлы оставлены на месте.") from exc
+    except OSError as exc:
+        raise RuntimeError("Не удалось скачать архив с GitHub. Проверьте интернет и повторите позже.") from exc
+    return _install_release(root, files)

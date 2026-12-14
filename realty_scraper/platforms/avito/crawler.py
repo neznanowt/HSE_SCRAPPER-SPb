@@ -1,8 +1,8 @@
-"""Обход Авито: выдача (с нарезкой по цене) и карточки. Блокировки распознаются и останавливают запуск."""
+"""Crawl Avito price ranges and retain page-level progress across interrupted runs."""
 
 from __future__ import annotations
 
-import gzip
+import json
 import logging
 import math
 import time
@@ -12,14 +12,23 @@ from pathlib import Path
 from ... import db
 from ...browser import BrowserSession, FetchError
 from ...config import Config
-from ...models import BlockedError, DeadlineReached, FetchResult, ParseError, SearchPage
+from ...diagnostics import STAGES, issue
+from ...models import BlockedError, DeadlineReached, FetchResult, PageReady, ParseError, SearchCard, SearchPage
 from ...utils import now_msk
+from ..html import document, text
+from ..items import collect_items, store_item
+from ..pages import access_denied, save_html
 from . import PLATFORM
 from .parse_item import HYDRATION_MARK, parse_item_page
 from .parse_search import EMPTY_MARKERS, parse_search_page
-from .urls import search_url
+from .urls import id_from_url, search_url
 
 log = logging.getLogger("realty")
+
+SEARCH_READY = PageReady('[data-marker="item"][data-item-id], [data-marker="search-results/empty"]',
+                         ("AggregateOffer",))
+ITEM_READY = PageReady('[data-marker="item-view/item-id"], [data-marker="item-view/item-price"]',
+                       (HYDRATION_MARK,))
 
 BLOCK_PHRASES = (
     "доступ ограничен", "доступ временно ограничен", "проблема с ip",
@@ -27,19 +36,43 @@ BLOCK_PHRASES = (
 )
 
 
+CLOSED_ITEM_MESSAGES = (
+    "Объявление закрыто", "Объявление истекло", "Пользователь его удалил",
+)
+
+
+def _is_closed_item_page(html: str) -> bool:
+    if not any(message in html for message in CLOSED_ITEM_MESSAGES):
+        return False
+
+    heading = document(html).find(".//h1")
+    if text(heading) != "Объявление не посмотреть":
+        return False
+
+    message = text(next(heading.itersiblings(tag="p"), None))
+    return (message or "").rstrip(".") in CLOSED_ITEM_MESSAGES
+
+
 def classify_page(res: FetchResult, expect: str) -> str:
-    """ok | empty | not_found | blocked | unexpected."""
+    """Distinguish empty search results, removed listings and access checks before parsing."""
     html = res.html
-    if expect == "item" and res.status in (404, 410):
-        return "not_found"
+    if access_denied(res):
+        return "blocked"
     if expect == "item":
+        if res.status in (404, 410):
+            return "not_found"
+        if res.status in (None, 200):
+            if (res.title or "").strip().casefold() == "ошибка 404. страница не найдена":
+                return "not_found"
+            if _is_closed_item_page(html):
+                return "closed"
         has_content = HYDRATION_MARK in html or 'data-marker="item-view/' in html
     else:
-        has_content = 'data-marker="item"' in html or 'data-marker="page-title/count"' in html
+        has_content = 'data-marker="item"' in html or 'data-marker="page-title/count"' in html or "AggregateOffer" in html
     if has_content and (res.status or 200) < 400:
         return "ok"
     low = (res.title or "").lower() + " " + html[:300_000].lower()
-    if res.status in (403, 429) or any(p in low for p in BLOCK_PHRASES):
+    if any(p in low for p in BLOCK_PHRASES):
         return "blocked"
     if expect == "search" and any(p in low for p in EMPTY_MARKERS):
         return "empty"
@@ -53,65 +86,65 @@ class StopCrawl(Exception):
 class AvitoCrawler:
     platform = PLATFORM
 
-    def __init__(self, cfg: Config, session: BrowserSession, con, run_id: int, deadline: float | None = None):
+    def __init__(self, cfg: Config, session: BrowserSession, con, run_id: int, deadline: float | None = None,
+                 *, stop_on_block: bool = False):
         self.cfg = cfg
         self.acfg = cfg.avito
         self.session = session
         self.con = con
         self.run_id = run_id
         self.deadline = deadline
+        self.stop_on_block = stop_on_block
         self.timings = {"search": [], "item": []}
 
-    # ---------- загрузка с проверкой блокировок ----------
     def _err(self, stage, url, kind, msg):
-        log.warning("[%s] %s: %s — %s", stage, kind, url, msg)
+        log.warning("Авито — %s. %s", STAGES.get(stage, stage), issue(kind, msg))
+        log.debug("Авито — %s, %s — %s", stage, kind, msg)
         db.log_error(self.con, self.run_id, PLATFORM, stage, url, kind, msg, now_msk())
 
     def _debug_dump(self, res: FetchResult, tag: str) -> Path:
         p = self.cfg.path("debug", f"{now_msk():%Y%m%d_%H%M%S}_{tag}.html.gz")
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with gzip.open(p, "wt", encoding="utf-8") as f:
-            f.write(res.html)
+        save_html(p, res.html)
         return p
 
     def get(self, url: str, expect: str) -> tuple[FetchResult | None, str]:
         pc = self.cfg.pacing
         blocks = 0
-        wait_sel = '[data-marker="item"]' if expect == "search" else None
+        wait_sel = SEARCH_READY if expect == "search" else ITEM_READY
         while True:
-            t0 = time.monotonic()
             try:
                 res = self.session.fetch(url, wait_selector=wait_sel)
             except FetchError as e:
                 self._err(expect, url, "fetch_error", str(e))
                 return None, "fetch_error"
-            self.timings[expect].append(time.monotonic() - t0)
+            self.timings[expect].append(res.elapsed_s)
             kind = classify_page(res, expect)
-            if kind in ("ok", "empty", "not_found"):
+            if kind in ("ok", "empty", "not_found", "closed"):
                 return res, kind
             if kind == "unexpected":
                 dump = self._debug_dump(res, f"unexpected_{expect}")
                 self._err(expect, url, "unexpected_page", f"status={res.status} title={res.title!r} saved={dump.name}")
                 return res, kind
-            # блокировка
             blocks += 1
             shot = self.cfg.path("debug", f"{now_msk():%Y%m%d_%H%M%S}_blocked.png")
             self.session.screenshot(shot)
             self._err(expect, url, "blocked", f"status={res.status} title={res.title!r} screenshot={shot.name}")
-            # человек видит окно браузера (режим connect или видимый браузер) — даём ему пройти проверку
+            if self.stop_on_block:
+                raise BlockedError(f"Авито ограничил доступ (HTTP {res.status})")
+            # Only an operator can complete an interactive check in the visible browser.
             operator = self.session.interactive and (pc.wait_for_operator or self.cfg.browser.mode == "connect")
             if operator and self._wait_for_operator(expect):
                 continue
             if blocks > pc.max_block_retries:
                 raise BlockedError(f"Авито блокирует запросы ({blocks} раз подряд): {res.title!r}")
-            if not operator:  # ожидание оператора и так было паузой
+            if not operator:  # Waiting for the operator already provided a pause.
                 log.warning("Пауза %.0f с после блокировки", pc.block_pause_s)
                 self.session.sleep(pc.block_pause_s)
 
     def _wait_for_operator(self, expect: str) -> bool:
         wait = self.cfg.pacing.operator_wait_max_s
         self.session.bring_to_front()
-        print("\a", end="", flush=True)  # звуковой сигнал в консоли
+        print("\a", end="", flush=True)
         log.warning("Авито показал проверку или ограничил доступ. Если в окне Chrome есть проверка «я не робот» — "
                     "пройдите её, сбор продолжится сам. Если просто «Доступ ограничен», ничего делать не нужно: "
                     "жду до %.0f мин и пробую снова.", wait / 60)
@@ -131,64 +164,139 @@ class AvitoCrawler:
         if self.deadline is not None and time.monotonic() > self.deadline:
             raise DeadlineReached()
 
-    # ---------- выдача ----------
-    def crawl_search(self, max_cards: int | None = None, sliced: bool = True) -> dict:
-        """Обходит выдачу. Если в запросе больше slice_threshold объявлений, делит ценовой диапазон пополам
-        (по геометрическому среднему), пока каждая часть не уместится в 100 страниц."""
-        st = Counter()
+    def crawl_search(self, max_cards: int | None = None, sliced: bool = True, *, resume: bool = False,
+                     stats: Counter | None = None, standalone_scan: bool = False,
+                     keep_checkpoint: bool = False) -> dict:
+        """Partition the search by price and checkpoint completed pages for an explicit resume."""
+        st = stats if stats is not None else Counter()
+        st["complete"] = False
+        st["started_at"] = now_msk().isoformat(timespec="seconds")
         self._seen: set[str] = set()
         self._max_cards = max_cards
         self._complete = True
-        self._started = now_msk()
+        self._save_pages = sliced and max_cards is None and not standalone_scan
+        self._resume_pages = resume and self._save_pages
+        if resume and (not sliced or max_cards is not None):
+            raise ValueError("Возобновить можно только полный поиск с разбивкой по цене")
+        # An independent search must not overwrite progress from a full run.
+        if self._save_pages:
+            self._start_checkpoint(resume)
         a = self.acfg
+        lo, hi = (a.price_min, a.price_max) if sliced else (None, None)
         try:
-            lo, hi = (a.price_min, a.price_max) if sliced else (None, None)
             first = self._search_page(lo, hi, 1, st)
             if first is not None:
-                st["total_in_query"] = first.total_count or 0
+                if first.total_count is not None:
+                    st["total_in_query"] = first.total_count
                 self._crawl_range(lo, hi, first, st, depth=0, sliced=sliced)
             else:
                 self._complete = False
         except (StopCrawl, DeadlineReached) as e:
             self._complete = False
             st["stopped"] = type(e).__name__
-        st["unique_cards"] = len(self._seen)
-        st["complete"] = self._complete and max_cards is None
-        st["started_at"] = self._started.isoformat(timespec="seconds")
+        else:
+            st["complete"] = self._complete and max_cards is None
+        finally:
+            st["unique_cards"] = len(self._seen)
+        # A full run clears pages atomically when it enters the detail stage.
+        if st["complete"] and self._save_pages and not keep_checkpoint:
+            with self.con:
+                db.clear_avito_search(self.con)
         return dict(st)
+
+    def _start_checkpoint(self, resume: bool):
+        a = self.acfg
+        filters = [a.base_url, a.search_path, a.region_slug, a.sort, a.price_min, a.price_max,
+                   a.slice_threshold, a.min_slice_width, a.max_pages_per_query]
+        settings = json.dumps(["catalog-v3", *filters])
+        if resume:
+            row = self.con.execute("SELECT settings, pages_json FROM avito_search_checkpoint WHERE id=1").fetchone()
+            if not row:
+                raise RuntimeError("Нет незавершённого полного обхода Авито")
+            if row["settings"] == settings:
+                return
+            if row["settings"] == json.dumps(["catalog-v2", *filters]):
+                # Migrate saved pages and their format marker in one transaction.
+                with self.con:
+                    for key, payload in json.loads(row["pages_json"]).items():
+                        lo, hi, page = map(int, key.split(":"))
+                        self._save_page(lo, hi, page, payload)
+                    self.con.execute("UPDATE avito_search_checkpoint SET settings=?, pages_json='{}' WHERE id=1",
+                                     (settings,))
+                return
+            if row["settings"] != json.dumps(filters):
+                raise RuntimeError("Настройки выдачи изменились. Верните прежние настройки для продолжения "
+                                   "или выберите 1 для нового полного обхода.")
+            log.info("Правила отбора Авито обновились. Перечитываю страницы прежнего незавершённого обхода.")
+        with self.con:
+            db.clear_avito_search(self.con)
+            self.con.execute("INSERT INTO avito_search_checkpoint VALUES (1, ?, '{}')", (settings,))
+
+    def _save_page(self, lo, hi, page, payload):
+        # Save just this page in the same transaction as its listings.
+        self.con.execute("INSERT OR REPLACE INTO avito_search_pages VALUES (?,?,?,?)",
+                         (lo, hi, page, json.dumps(payload, separators=(",", ":"))))
+
+    def _reset_range(self, lo, hi, *, descendants: bool = False):
+        if not self._save_pages:
+            return
+        where = "price_min>=? AND price_max<=?" if descendants else "price_min=? AND price_max=?"
+        with self.con:
+            self.con.execute("DELETE FROM avito_search_pages WHERE " + where, (lo, hi))
 
     def _search_page(self, lo, hi, page, st):
         self._check_deadline()
+        if self._resume_pages:
+            row = self.con.execute("SELECT payload FROM avito_search_pages "
+                                   "WHERE price_min=? AND price_max=? AND page=?", (lo, hi, page)).fetchone()
+            if row:
+                total, ids, has_next, foreign, empty = json.loads(row[0])
+                self._seen.update(ids)
+                st["resumed_pages"] += 1
+                return SearchPage(total, [SearchCard(lid, "") for lid in ids], has_next, foreign, empty)
+
         url = search_url(self.acfg, page=page, pmin=lo, pmax=hi)
         res, kind = self.get(url, "search")
         st["search_pages"] += 1
         if kind == "empty":
-            return SearchPage(total_count=0, cards=[], has_next=False, empty=True)
-        if kind != "ok":
+            sp = SearchPage(total_count=0, cards=[], has_next=False, empty=True)
+        elif kind == "ok":
+            if self.acfg.save_raw_search:
+                p = self.cfg.path("raw", PLATFORM, "search", f"{res.fetched_at:%Y-%m-%d}",
+                                  f"{res.fetched_at:%H%M%S}_p{page}_{lo}_{hi}.html.gz")
+                save_html(p, res.html)
+            sp = parse_search_page(res.html, self.acfg.base_url, self.acfg.region_slug)
+        else:
             self._complete = False
             st["search_failed"] += 1
             return None
-        if self.acfg.save_raw_search:
-            p = self.cfg.path("raw", PLATFORM, "search", f"{res.fetched_at:%Y-%m-%d}",
-                              f"{res.fetched_at:%H%M%S}_p{page}_{lo}_{hi}.html.gz")
-            p.parent.mkdir(parents=True, exist_ok=True)
-            with gzip.open(p, "wt", encoding="utf-8") as f:
-                f.write(res.html)
-        sp = parse_search_page(res.html, self.acfg.base_url, self.acfg.region_slug)
         st["foreign_skipped"] += sp.foreign_skipped
+        if not sp.cards and sp.total_count == 0 and not sp.has_next:
+            sp.empty = True
         if not sp.cards and not sp.empty:
             self._err("search", url, "no_cards", f"total={sp.total_count}")
-        per_page = 60
-        for i, card in enumerate(sp.cards):
-            db.upsert_search_card(self.con, PLATFORM, card, self.run_id, res.fetched_at, (page - 1) * per_page + i)
-            if card.listing_id not in self._seen:
-                self._seen.add(card.listing_id)
-                st["cards"] += 1
-        self.con.commit()
-        rng = "без фильтра цены" if lo is None and hi is None else f"{lo or 0:,}–{hi:,} ₽".replace(",", " ")
-        log.info("Выдача [%s] стр.%d: %d карточек (всего в запросе %s, уникальных %d)",
-                 rng, page, len(sp.cards), sp.total_count, len(self._seen))
+            self._complete = False
+            st["search_failed"] += 1
+            return None
+        if hi is not None and any(card.price is not None and not lo <= card.price <= hi for card in sp.cards):
+            self._err("search", url, "price_out_of_range", "Выдача содержит цену за границами запроса")
+            self._complete = False
+            st["search_failed"] += 1
+            return None
+        ids = [card.listing_id for card in sp.cards]
+        with self.con:
+            for i, card in enumerate(sp.cards):
+                db.upsert_search_card(self.con, PLATFORM, card, self.run_id, res.fetched_at, (page - 1) * 60 + i)
+            if self._save_pages:
+                self._save_page(lo, hi, page, (sp.total_count, ids, sp.has_next, sp.foreign_skipped, sp.empty))
+        new = len(self._seen)
+        self._seen.update(ids)
+        st["cards"] += len(self._seen) - new
+        log.info("Выдача [%s:%s] стр.%d: %d карточек (всего в запросе %s, уникальных %d)",
+                 lo, hi, page, len(ids), sp.total_count, len(self._seen))
         if self._max_cards and len(self._seen) >= self._max_cards:
+            if page == 1 and sp.total_count is not None:
+                st["total_in_query"] = sp.total_count
             raise StopCrawl()
         return sp
 
@@ -199,43 +307,63 @@ class AvitoCrawler:
             mid = self._split(lo, hi)
             left = self._search_page(lo, mid, 1, st)
             right = self._search_page(mid + 1, hi, 1, st)
-            if left is None or right is None:
+            if left is not None and right is not None:
+                child_total = (left.total_count or 0) + (right.total_count or 0)
+                if child_total > 1.5 * total + 50 or child_total < total - max(2, total // 100):
+                    self._err("search", search_url(a, 1, lo, hi), "slice_count_mismatch",
+                              f"parent={total} left={left.total_count} right={right.total_count}")
+                    self._complete = False
+                    self._reset_range(lo, hi, descendants=True)
+                    return
+            left_ids = self._crawl_range(lo, mid, left, st, depth + 1, sliced) if left is not None else None
+            right_ids = self._crawl_range(mid + 1, hi, right, st, depth + 1, sliced) if right is not None else None
+            if left_ids is None or right_ids is None:
+                return None
+            # Matching counts alone can hide a missing ID offset by a duplicate in the other half.
+            combined = left_ids | right_ids
+            if (len(combined) != total or not left_ids.isdisjoint(right_ids)
+                    or any(card.listing_id not in combined for card in first.cards)):
+                self._err("search", search_url(a, 1, lo, hi), "slice_id_mismatch",
+                          f"ожидалось={total} уникальных={len(combined)} слева={len(left_ids)} справа={len(right_ids)}")
                 self._complete = False
-            elif (left.total_count or 0) + (right.total_count or 0) > 1.5 * total + 50:
-                self._err("search", search_url(a, 1, lo, mid), "price_filter_ignored",
-                          f"parent={total} left={left.total_count} right={right.total_count}")
-                self._complete = False
-                self._crawl_pages(lo, hi, first, st)
-                return
-            if left is not None:
-                self._crawl_range(lo, mid, left, st, depth + 1, sliced)
-            if right is not None:
-                self._crawl_range(mid + 1, hi, right, st, depth + 1, sliced)
-            return
-        self._crawl_pages(lo, hi, first, st)
+                self._reset_range(lo, hi, descendants=True)
+                return None
+            return combined
+        return self._crawl_pages(lo, hi, first, st)
 
     def _crawl_pages(self, lo, hi, first, st):
         a = self.acfg
-        total = first.total_count or 0
-        per_page = max(len(first.cards), 1)
-        need = min(a.max_pages_per_query, math.ceil(total / per_page)) if total else 1
-        pages, cards, has_next = 1, len(first.cards), first.has_next
-        if total > a.max_pages_per_query * per_page and not self._max_cards:  # в пилоте это ожидаемо
-            self._complete = False
-            self._err("search", search_url(a, 1, lo, hi), "slice_too_big",
-                      f"{total} объявлений не помещаются в {a.max_pages_per_query} страниц")
-        page = 2
-        while page <= need and has_next:
-            sp = self._search_page(lo, hi, page, st)
-            if sp is None:
+        total = first.total_count
+        page = 1
+        cards = {card.listing_id for card in first.cards}
+        foreign = first.foreign_skipped
+        last = first
+        failed = False
+        count_changed = False
+        while last.has_next and page < a.max_pages_per_query:
+            next_page = self._search_page(lo, hi, page + 1, st)
+            if next_page is None:
+                failed = True
                 break
-            pages += 1
-            cards += len(sp.cards)
-            if not sp.cards:
-                break
-            has_next = sp.has_next
             page += 1
-        db.log_slice(self.con, self.run_id, PLATFORM, lo, hi, total, pages, cards, complete=pages >= need)
+            if next_page.cards and next_page.total_count != total:
+                count_changed = True
+            fresh = {card.listing_id for card in next_page.cards} - cards
+            cards.update(fresh)
+            foreign += next_page.foreign_skipped
+            last = next_page
+            if not fresh:
+                break
+        complete = not failed and not count_changed and not last.has_next and len(cards) == total
+        if not complete and self._max_cards is None:
+            self._complete = False
+            if not failed:
+                self._err("search", search_url(a, page, lo, hi), "slice_incomplete",
+                          f"ожидалось={total} уникальных={len(cards)} чужих={foreign} страниц={page} "
+                          f"изменился_счётчик={count_changed}")
+                self._reset_range(lo, hi)
+        db.log_slice(self.con, self.run_id, PLATFORM, lo, hi, total, page, len(cards), complete=complete)
+        return cards if complete else None
 
     @staticmethod
     def _split(lo: int, hi: int) -> int:
@@ -245,50 +373,13 @@ class AvitoCrawler:
             mid = (lo + hi) // 2
         return int(round(mid, -4)) if hi - lo > 100_000 else mid
 
-    # ---------- карточки ----------
-    def crawl_items(self, mode: str, limit: int | None = None) -> dict:
-        now = now_msk()
-        rows = db.select_items(self.con, PLATFORM, mode, limit, now, self.acfg.refresh_after_days, self.run_id)
-        st = Counter(selected=len(rows))
-        log.info("Карточки (%s): к обходу %d", mode, len(rows))
-        for row in rows:
-            try:
-                self._check_deadline()
-                res, kind = self.get(row["url"], "item")
-            except DeadlineReached:
-                st["stopped_by_deadline"] = 1
-                break
-            if kind == "not_found":
-                db.set_status(self.con, PLATFORM, row["listing_id"], "removed", res.fetched_at, f"http {res.status}")
-                st["removed"] += 1
-                continue
-            if kind != "ok":
-                st["failed"] += 1
-                continue
-            try:
-                item = parse_item_page(res.html, res.fetched_at, self.acfg.base_url,
-                                       self.cfg.seller_hash_salt, self.acfg.image_sizes)
-            except ParseError as e:
-                dump = self._debug_dump(res, f"parse_{row['listing_id']}")
-                self._err("item", row["url"], "parse_error", f"{e}; saved={dump.name}")
-                st["parse_error"] += 1
-                continue
-            if item.listing["listing_id"] != str(row["listing_id"]):
-                self._err("item", row["url"], "id_mismatch",
-                          f"ожидали {row['listing_id']}, получили {item.listing['listing_id']}")
-            raw_path = self._save_raw(res, item.listing["listing_id"]) if self.acfg.save_raw_items else None
-            db.upsert_item(self.con, PLATFORM, item, self.run_id, res.fetched_at, raw_path)
-            st["parsed"] += 1
-            st[f"status_{item.status}"] += 1
-            if item.source != "hydration":
-                st["dom_fallback"] += 1
-            if st["parsed"] % 25 == 0:
-                log.info("Карточки (%s): %d/%d", mode, st["parsed"], len(rows))
-        return dict(st)
+    def _parse_item(self, result, url):
+        return parse_item_page(result.html, result.fetched_at, self.acfg.base_url,
+                               self.cfg.seller_hash_salt, self.acfg.image_sizes)
 
-    def _save_raw(self, res: FetchResult, listing_id: str) -> str:
-        p = self.cfg.path("raw", PLATFORM, "items", f"{res.fetched_at:%Y-%m-%d}", f"{listing_id}.html.gz")
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with gzip.open(p, "wt", encoding="utf-8") as f:
-            f.write(res.html)
-        return str(p.relative_to(self.cfg.data_path))
+    def _read_item(self, lid, url):
+        result, kind = self.get(url, "item")
+        return store_item(self, lid, url, result, kind, id_from_url, self._parse_item)
+
+    def crawl_items(self, mode: str, limit: int | None = None, *, stats=None) -> dict:
+        return collect_items(self, mode, limit, self._read_item, stats)

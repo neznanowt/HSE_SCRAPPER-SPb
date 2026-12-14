@@ -1,67 +1,80 @@
-"""Конфигурация. Значения по умолчанию подходят для пилота; переопределяются в config.yaml."""
+"""Resolve relative paths from the configuration file so the working directory can change."""
 
 from __future__ import annotations
 
 import os
+import secrets
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 
 import yaml
 
 
+def get_or_create_salt(project_dir: Path) -> str:
+    """Reuse the project salt to keep seller pseudonyms stable across installations."""
+    path = Path(project_dir) / "seller_salt.txt"
+    if path.exists():
+        return path.read_text(encoding="utf-8").strip()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    salt = secrets.token_hex(16)
+    with path.open("x", encoding="utf-8") as f:
+        f.write(salt)
+    return salt
+
+
 @dataclass
 class BrowserConfig:
-    # launch  — сборщик сам запускает браузер (сервер, Colab);
-    # connect — подключается к отдельному окну Chrome на этом компьютере и работает в своей вкладке.
+    # Launch owns a browser process. Connect owns a tab in a separate Chrome profile.
     mode: str = "launch"
-    cdp_url: str = "http://127.0.0.1:9222"  # порт отладки Chrome (connect)
-    chrome_path: str | None = None  # путь к chrome.exe; None — найти автоматически (connect)
-    connect_profile_dir: str | None = None  # профиль Chrome для сборщика; None — %LOCALAPPDATA%\AvitoScraperChrome
-    auto_start_chrome: bool = True  # если Chrome с портом отладки не запущен — запустить его (connect)
-    chrome_args: list[str] = field(default_factory=list)  # доп. аргументы при автозапуске Chrome
-    channel: str | None = "chrome"  # установленный Google Chrome; None — встроенный Chromium Playwright
-    headless: bool = False  # Авито хуже относится к headless; на сервере без экрана — xvfb-run
-    user_data_dir: str = "browser_profile"  # относительно data_dir; куки сохраняются между запусками
-    proxy: str | None = None  # "http://user:pass@host:port"
-    user_agent: str | None = None  # None — родной UA браузера (в headless убирается слово Headless)
+    cdp_url: str = "http://127.0.0.1:9222"
+    chrome_path: str | None = None
+    connect_profile_dir: str | None = None
+    auto_start_chrome: bool = True
+    chrome_args: list[str] = field(default_factory=list)
+    channel: str | None = "chrome"  # None selects the Chromium build bundled with Playwright.
+    headless: bool = False
+    user_data_dir: str = "browser_profile"
+    proxy: str | None = None
+    user_agent: str | None = None
     locale: str = "ru-RU"
     timezone: str = "Europe/Moscow"
     viewport_width: int = 1366
     viewport_height: int = 900
     page_timeout_s: int = 60
+    content_timeout_s: float = 8.0  # Starts after DOMContentLoaded.
     block_resources: list[str] = field(default_factory=lambda: ["image", "media", "font"])
 
 
 @dataclass
 class PacingConfig:
-    delay_min_s: float = 7.0  # пауза между страницами
+    delay_min_s: float = 7.0
     delay_max_s: float = 16.0
-    long_pause_every: int = 40  # каждые N страниц — длинная пауза
+    long_pause_every: int = 40
     long_pause_min_s: float = 60.0
     long_pause_max_s: float = 180.0
-    block_pause_s: float = 900.0  # пауза после блокировки
-    max_block_retries: int = 2  # после стольких блокировок подряд запуск останавливается
-    wait_for_operator: bool = False  # в видимом браузере ждать, пока человек пройдёт проверку
+    block_pause_s: float = 900.0
+    max_block_retries: int = 2
+    wait_for_operator: bool = False
     operator_wait_max_s: float = 900.0
 
 
 @dataclass
 class AvitoConfig:
     base_url: str = "https://www.avito.ru"
-    region_slug: str = "sankt-peterburg"  # объявления других регионов в выдаче отбрасываются
+    region_slug: str = "sankt-peterburg"
     search_path: str = "/sankt-peterburg/kvartiry/prodam/vtorichka-ASgBAgICAkSSA8YQ5geMUg"
-    sort: int | None = 104  # 104 — по дате
-    max_pages_per_query: int = 100  # больше Авито не отдаёт
-    slice_threshold: int = 4800  # если в запросе больше объявлений — делим ценовой диапазон
+    sort: int | None = 104  # Avito uses 104 for date order.
+    max_pages_per_query: int = 100
+    slice_threshold: int = 4800  # Split large result sets into smaller price ranges.
     price_min: int = 0
     price_max: int = 2_000_000_000
     min_slice_width: int = 50_000
     save_raw_items: bool = True
     save_raw_search: bool = False
-    refresh_after_days: int = 30  # повторный разбор карточки (просмотры, правки описания, фото)
+    refresh_after_days: int = 30
     max_new_items_per_run: int = 1500
     max_refresh_per_run: int = 300
-    max_verify_per_run: int = 300  # проверка пропавших из выдачи (сняты/проданы?)
+    max_verify_per_run: int = 300
     image_sizes: list[str] = field(default_factory=lambda: ["640x480", "1280x960"])
 
 
@@ -80,11 +93,8 @@ class PhotoConfig:
 class Config:
     data_dir: str = "data"
     db_name: str = "realty.sqlite"
-    # Отдельный путь к базе. Нужен в Colab: SQLite держим на локальном диске, а не на Google Drive
-    # (сетевая ФС Drive плохо переносит запись SQLite), и копируем на Drive после запуска.
+    # Keep active SQLite files local. Only a completed backup belongs in a sync folder.
     db_file: str | None = None
-    # Куда класть копию базы после каждого запуска (например, в папку Google Drive на компьютере,
-    # чтобы команда видела данные в Colab). Сама база при этом остаётся на локальном диске.
     db_copy_to: str | None = None
     seller_hash_salt: str = "change-me"
     browser: BrowserConfig = field(default_factory=BrowserConfig)
@@ -131,7 +141,7 @@ def _merge(obj, data: dict, where: str):
 
 
 def load_config(path: str | os.PathLike | None = None) -> Config:
-    """Читает YAML. Путь: аргумент, переменная REALTY_CONFIG или ./config.yaml (если есть)."""
+    """Load an explicit path, then REALTY_CONFIG, then the local config.yaml if present."""
     path = path or os.environ.get("REALTY_CONFIG")
     if path is None and Path("config.yaml").exists():
         path = "config.yaml"
@@ -139,6 +149,15 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
     if path:
         p = Path(path).resolve()
         with open(p, encoding="utf-8") as f:
-            _merge(cfg, yaml.safe_load(f) or {}, "")
+            try:
+                values = yaml.safe_load(f)
+            except yaml.YAMLError as exc:
+                # A YAML error can quote a line containing credentials. Report its location only.
+                mark = getattr(exc, "problem_mark", None)
+                location = f", строка {mark.line + 1}" if mark else ""
+                raise ValueError(f"Ошибка YAML в {p}{location}. Проверьте отступы и кавычки.") from None
+            if not isinstance(values, dict):
+                raise ValueError(f"В {p} ожидаются параметры в формате «data_dir: data»")
+            _merge(cfg, values, "")
         cfg.base_dir = p.parent
     return cfg
