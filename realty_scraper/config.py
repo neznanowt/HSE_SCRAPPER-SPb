@@ -90,6 +90,13 @@ class PhotoConfig:
 
 
 @dataclass
+class VisionConfig:
+    prob_cutoff: float = 0.25
+    room_conf_min: float = 0.0
+    batch_size: int = 64
+
+
+@dataclass
 class Config:
     data_dir: str = "data"
     db_name: str = "realty.sqlite"
@@ -101,6 +108,7 @@ class Config:
     pacing: PacingConfig = field(default_factory=PacingConfig)
     avito: AvitoConfig = field(default_factory=AvitoConfig)
     photos: PhotoConfig = field(default_factory=PhotoConfig)
+    vision: VisionConfig = field(default_factory=VisionConfig)
     base_dir: Path = field(default_factory=Path.cwd, repr=False)
 
     @property

@@ -41,24 +41,31 @@ def _archive(tmp_path, overrides=None, omit=()):
     files = {path: b"" for path in local_setup.REQUIRED_FILES}
     files.update({
         "realty_scraper/__init__.py": b"version = 2\n",
-        "windows/run.bat": b"@echo off\n",
+        "MAIN/run_scrapper.bat": b"@echo off\n",
         "README.md": b"New manual",
         "СТАРТ.txt": b"Start here",
         "config.yaml": b"unexpected",
         "data/realty.sqlite": b"unexpected",
         "data/photos/example.jpg": b"unexpected",
+        "vision_eval/checkpoints/room.pt": b"unexpected",
+        "vision_eval/new_photo/101/00_test.jpg": b"unexpected",
+        "econometrics/room_conditions_new.xlsx": b"unexpected",
+        ".venv-vision/example": b"unexpected",
+        "windows/run.bat": b"unexpected",
+        "econometrics/econometrics_predictions_real_estate.py": b"price = 1",
+        "econometrics/hedonic_regression.png": b"formula",
         ".venv/example": b"unexpected",
         "realty_scraper/config.yaml": b"unexpected",
         "tests/skip.py": b"unexpected",
         "realty_scraper/notebook.py": b"unexpected",
-        "windows/old.bat": b"unexpected",
+        "MAIN/old.bat": b"unexpected",
     })
     files.update(overrides or {})
     path = tmp_path / "main.zip"
     with zipfile.ZipFile(path, "w") as archive:
         for name, content in files.items():
             if name not in omit:
-                archive.writestr("avito-scrapper-hse-main/" + name, content)
+                archive.writestr("HSE_SCRAPPER-SPb-main/" + name, content)
     return path.as_uri()
 
 
@@ -79,13 +86,17 @@ def test_update_from_github_zip_keeps_settings_and_data(tmp_path):
     url = _archive(tmp_path)
     assert "обновлён" in local_setup.run_update(root, url)
     assert (root / "realty_scraper/__init__.py").read_bytes() == b"version = 2\n"
-    assert (root / "windows/run.bat").read_bytes() == b"@echo off\r\n"
+    assert (root / "MAIN/run_scrapper.bat").read_bytes() == b"@echo off\r\n"
     assert (root / "СТАРТ.txt").read_bytes() == b"Start here"
     assert (root / "README.md").read_bytes() == b"New manual"
     assert (root / "config.yaml").read_bytes() == b"local settings"
     assert (root / ".venv/example").read_bytes() == b"environment"
     assert (root / "data/realty.sqlite").read_bytes() == b"local database"
-    for file in ("data/photos", "realty_scraper/config.yaml", "realty_scraper/notebook.py", "tests", "windows/old.bat"):
+    assert (root / "econometrics/econometrics_predictions_real_estate.py").read_bytes() == b"price = 1"
+    assert (root / "econometrics/hedonic_regression.png").read_bytes() == b"formula"
+    for file in ("data/photos", "realty_scraper/config.yaml", "realty_scraper/notebook.py", "tests", "MAIN/old.bat",
+                 "vision_eval/checkpoints", "vision_eval/new_photo", "econometrics/room_conditions_new.xlsx",
+                 ".venv-vision", "windows/run.bat"):
         assert not (root / file).exists()
     assert "совпадают" in local_setup.run_update(root, url)
     backup, = (root / ".code-backups").glob("*.zip")
@@ -97,7 +108,9 @@ def test_update_from_github_zip_keeps_settings_and_data(tmp_path):
 @pytest.mark.parametrize("overrides, omit", [
     ({"realty_scraper/../config.yaml": b"wrong"}, ()),
     ({"realty_scraper/cli.py": b"syntax error !"}, ()),
-    ({}, ("windows/run.bat",)),
+    ({}, ("MAIN/run_scrapper.bat",)),
+    ({}, ("MAIN/run_vision.bat",)),
+    ({}, ("vision_eval/predict.py",)),
 ])
 def test_bad_archive_never_changes_installation(tmp_path, overrides, omit):
     root = _installation(tmp_path)
@@ -113,7 +126,7 @@ def test_write_failure_restores_old_files_and_removes_new_ones(tmp_path, monkeyp
     replace = local_setup.os.replace
 
     def fail_on_menu(src, dst):
-        if dst == root / "windows/run.bat":
+        if dst == root / "MAIN/run_scrapper.bat":
             raise PermissionError("locked")
         replace(src, dst)
 
@@ -123,7 +136,7 @@ def test_write_failure_restores_old_files_and_removes_new_ones(tmp_path, monkeyp
     assert (root / "realty_scraper/__init__.py").read_bytes() == b"version = 1\n"
     assert (root / "README.md").read_bytes() == b"Old manual"
     assert not (root / "СТАРТ.txt").exists()
-    assert not (root / "windows/setup.bat").exists()
+    assert not (root / "MAIN/run_setup.bat").exists()
     assert not list(root.rglob(".code-update-*"))
 
 
@@ -139,5 +152,5 @@ def test_replacements_inherit_the_destination_directory(tmp_path, monkeypatch):
 
     monkeypatch.setattr(local_setup.os, "replace", check_sibling)
     local_setup.run_update(root, _archive(tmp_path))
-    assert targets[-1] == root / "windows/run.bat"
+    assert targets[-1] == root / "MAIN/run_scrapper.bat"
     assert not list(root.rglob(".code-update-*"))

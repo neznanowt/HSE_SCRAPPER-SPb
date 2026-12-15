@@ -1,0 +1,10 @@
+# Optional dependencies for MAIN/run_vision.bat. Keep the collector's .venv independent.
+torch>=2.6
+torchvision>=0.21
+numpy>=1.26
+Pillow>=10
+PyYAML>=6
+tzdata; platform_system == "Windows"
+openpyxl>=3.1
+# The original train.py and predict.py use pandas for CSV and Excel.
+pandas>=2.2

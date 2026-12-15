@@ -20,11 +20,28 @@ from .config import BrowserConfig, Config, get_or_create_salt, load_config
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PROJECT_FOLDER = "Scraper_avito"
-REPO_ZIP = "https://github.com/neznanowt/avito-scrapper-hse/archive/refs/heads/main.zip"
-WINDOWS_FILES = {"README.md", "СТАРТ.txt", "requirements.txt", "windows/run.bat", "windows/setup.bat"}
-REQUIRED_FILES = WINDOWS_FILES | {
+REPO_ZIP = "https://github.com/neznanowt/HSE_SCRAPPER-SPb/archive/refs/heads/main.zip"
+WINDOWS_FILES = {"README.md", "СТАРТ.txt", "requirements.txt", "MAIN/run_scrapper.bat", "MAIN/run_setup.bat",
+                 "MAIN/run_vision.bat", "requirements-vision.txt"}
+VISION_FILES = {"MAIN/run_vision.bat", "requirements-vision.txt", "realty_scraper/vision.py",
+                "realty_scraper/vision_model.py", "realty_scraper/vision_report.py"}
+# Only the original CLI and its documentation belong in the Windows release.
+# Never import weights, marked images or workbooks from a downloaded archive.
+ORIGINAL_VISION = {
+    "vision_eval/" + name for name in (
+        "aggregation.py", "config.py", "data_prep.py", "inference.py", "model_classif.py",
+        "predict.py", "train.py", "README.md", "TRAINING_DATA.md", "USAGE.md", "requirements.txt",
+        "dev/tune.py", "dev/grids/ordinal_check.py", "dev/docs/combining_rules.md", "dev/docs/TUNING_USAGE.md",
+    )
+}
+VISION_FILES |= ORIGINAL_VISION
+# The separate economics script has its own inputs. Never ship workbooks in an update.
+ECONOMETRICS_FILES = {"econometrics/econometrics_predictions_real_estate.py",
+                      "econometrics/hedonic_regression.png", "econometrics/requirements.txt"}
+RELEASE_FILES = WINDOWS_FILES | ORIGINAL_VISION | ECONOMETRICS_FILES
+REQUIRED_FILES = WINDOWS_FILES | VISION_FILES | {
     "realty_scraper/__init__.py", "realty_scraper/__main__.py", "realty_scraper/cli.py",
-    "realty_scraper/local_setup.py", "realty_scraper/pipeline.py", "realty_scraper/diagnostics.py",
+    "realty_scraper/config.py", "realty_scraper/local_setup.py", "realty_scraper/pipeline.py", "realty_scraper/diagnostics.py",
     "realty_scraper/platforms/avito/crawler.py", "realty_scraper/platforms/domclick/parse.py",
     "realty_scraper/platforms/cian/parse.py",
 }
@@ -57,7 +74,7 @@ def setup_local(config_path: Path | None = None) -> Path:
         print(f"Создал настройки в {path}")
     print(f"Рабочая база — {cfg.db_path}")
     if cfg.browser.mode == "connect" and not (cfg.browser.chrome_path or find_chrome()):
-        print("Для сбора установите Google Chrome, затем снова откройте windows\\run.bat.")
+        print("Для сбора установите Google Chrome, затем снова откройте MAIN\\run_scrapper.bat.")
     return path
 
 
@@ -146,7 +163,7 @@ def run_setup(config_path: Path | None = None, answers: list[str] | None = None)
     print(f"\nГотово. Настройки: {config_path}")
     print(f"  данные (фото, отчёты, журналы): {data_dir}")
     print(f"  база: {local_db}" + (f"\n  копия базы для команды: {shared_db}" if on_drive else ""))
-    print("Для первого полного сбора откройте windows\\run.bat и выберите 1.\n")
+    print("Для первого полного сбора откройте MAIN\\run_scrapper.bat и выберите 1.\n")
     return config_path
 
 
@@ -179,19 +196,23 @@ def _read_release(data: bytes) -> dict[Path, bytes]:
             module = (parts[0] == "realty_scraper" and name.endswith(".py")
                       and all(p.isidentifier() for p in parts[1:-1]) and parts[-1][:-3].isidentifier()
                       and name != "realty_scraper/notebook.py")
-            if name not in WINDOWS_FILES and not module:
+            if name not in RELEASE_FILES and not module:
                 continue
             rel = Path(*parts)
             if rel in files or member.file_size > 4 * 1024 * 1024:
                 raise RuntimeError(f"Недопустимый файл в архиве обновления — {rel}")
             content = archive.read(member)
-            if module:
+            if rel.suffix == ".py":
                 # Reject syntax incompatible with this installation without running downloaded code.
                 compile(content, str(rel), "exec")
             if rel.suffix == ".bat":
                 content = content.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
             files[rel] = content
+    # An older archive would overwrite shared settings and leave run_vision.bat unusable.
     missing = REQUIRED_FILES - {p.as_posix() for p in files}
+    if VISION_FILES & missing:
+        raise RuntimeError("В архиве обновления нет полной версии модуля оценки. "
+                           "Локальные файлы сохранены. Дождитесь публикации версии с папками MAIN и vision_eval.")
     if missing:
         raise RuntimeError("Архив неполный. Не хватает файлов — " + ", ".join(sorted(missing)))
     return files
@@ -241,7 +262,7 @@ def _install_release(root: Path, files: dict[Path, bytes]) -> str:
     applied = []
     try:
         # Switch the menu last. cmd.exe has already read its entire update block.
-        for rel in sorted(changed, key=lambda p: p.as_posix() == "windows/run.bat"):
+        for rel in sorted(changed, key=lambda p: p.as_posix() == "MAIN/run_scrapper.bat"):
             dest = root / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             _replace_file(dest, changed[rel])
@@ -261,8 +282,8 @@ def _install_release(root: Path, files: dict[Path, bytes]) -> str:
         raise RuntimeError("Обновление отменено. Прежний код сохранён. Закройте редакторы файлов "
                            "и проверьте права на запись.") from exc
 
-    follow_up = ("Откройте windows\\setup.bat для установки новых зависимостей."
-                 if Path("requirements.txt") in changed else "Заново откройте windows\\run.bat.")
+    follow_up = ("Откройте MAIN\\run_setup.bat для установки новых зависимостей."
+                 if Path("requirements.txt") in changed else "Заново откройте MAIN\\run_scrapper.bat.")
     return f"Код обновлён из GitHub. Изменено файлов — {len(changed)}. Прежний код в {backup}.\n{follow_up}"
 
 
@@ -276,7 +297,7 @@ def run_update(root: Path = PROJECT_ROOT, zip_url: str = REPO_ZIP) -> str:
         if out.returncode:
             raise RuntimeError("Git не смог обновить ветку. Проверьте подключение и локальные изменения.\n"
                                + (out.stderr or out.stdout).strip())
-        return "Git завершил обновление. Заново откройте windows\\run.bat."
+        return "Git завершил обновление. Заново откройте MAIN\\run_scrapper.bat."
 
     try:
         with urllib.request.urlopen(zip_url, timeout=60) as response:

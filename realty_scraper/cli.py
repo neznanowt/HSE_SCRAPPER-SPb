@@ -49,8 +49,13 @@ def main(argv=None) -> int:
     start.add_argument("--fresh", action="store_true", help="начать с первой страницы, сохранив объявления и фото")
     start.add_argument("--resume", action="store_true", help="продолжить только незавершённые площадки и этапы")
 
-    sp = sub.add_parser("search-all", help="только выдача всех площадок с первой страницы")
-    sp.add_argument("--platform", choices=PLATFORMS, action="append")
+    for command, description in (
+        ("search-all", "только выдача всех площадок с первой страницы"),
+        ("items-all", "разбор новых карточек по собранным ID на всех площадках"),
+        ("photos-all", "скачивание фото и планировок на всех площадках"),
+    ):
+        sp = sub.add_parser(command, help=description)
+        sp.add_argument("--platform", choices=PLATFORMS, action="append")
 
     sp = sub.add_parser("search", help="только выдача")
     sp.add_argument("--max-cards", type=int)
@@ -143,7 +148,7 @@ def main(argv=None) -> int:
                 p.error("-n должно быть положительным")
             pipeline.run_platform_pilot(cfg, args.platform, args.n or pipeline.PILOT_SIZES[args.platform],
                                         photos=not args.no_photos)
-        elif args.cmd in ("collect", "daily-all", "search-all"):
+        elif args.cmd in ("collect", "daily-all", "search-all", "items-all", "photos-all"):
             platforms = list(dict.fromkeys(args.platform or PLATFORMS))
             if args.cmd == "daily-all":
                 if args.budget_hours < 0:
@@ -156,6 +161,10 @@ def main(argv=None) -> int:
                     return EXIT_OK
             elif args.cmd == "search-all":
                 statuses = pipeline.run_search_all(cfg, platforms)
+            elif args.cmd == "items-all":
+                statuses = pipeline.run_items_all(cfg, platforms)
+            elif args.cmd == "photos-all":
+                statuses = pipeline.run_photos_all(cfg, platforms)
             else:
                 if args.n < 1:
                     p.error("-n должно быть положительным")
@@ -166,7 +175,7 @@ def main(argv=None) -> int:
             results = set(statuses.values())
             if results == {"ok"}:
                 return EXIT_OK
-            print(f"Подробности — пункт 11 и журналы в {cfg.path('logs')}")
+            print(f"Подробности — пункт 13 и журналы в {cfg.path('logs')}")
             if "blocked" in results and len(results) > 1:
                 print("Для площадок с ограничением дождитесь восстановления доступа.")
             if results == {"blocked"}:

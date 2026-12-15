@@ -35,7 +35,7 @@ echo [2/3] Устанавливаю библиотеки сборщика. Пр�
 echo [3/3] Проверяю настройки
 "%PYEXE%" -B -m realty_scraper setup --local || goto failed
 echo Установка завершена. Для первого полного сбора в меню введите 1 и нажмите Enter.
-if /i not "%~1"=="--auto" echo Откройте меню через windows\run.bat
+if /i not "%~1"=="--auto" echo Откройте меню через MAIN\run_scrapper.bat
 if /i not "%~1"=="--auto" pause
 exit /b 0
 
@@ -44,27 +44,27 @@ echo Не удалось запустить Python 3.10 или новее ком
 echo Установите Python для Windows с https://www.python.org/downloads/
 echo Если на первом экране есть Add python.exe to PATH, отметьте его перед Install Now.
 echo В Python Install Manager такой галочки может не быть. Проверьте в новом окне PowerShell команду py -3 --version.
-echo Закройте это окно и заново откройте windows\run.bat.
+echo Закройте это окно и заново откройте MAIN\run_scrapper.bat.
 goto stop
 
 :incomplete
 echo В папке программы не хватает файлов. Распакуйте весь архив, сохранив структуру папок.
-echo Откройте windows\run.bat из распакованной папки.
+echo Откройте MAIN\run_scrapper.bat из распакованной папки.
 goto stop
 
 :broken
 echo Не удалось подготовить Python. Проверьте права на запись и установку Python.
-echo Если перенесли .venv со старого ПК, переименуйте только её и заново откройте windows\run.bat.
+echo Если перенесли .venv со старого ПК, переименуйте только её и заново откройте MAIN\run_scrapper.bat.
 echo Оставьте папку data и файл config.yaml на месте.
 goto stop
 
 :packagesfailed
 echo Не удалось установить библиотеки Python. Проверьте интернет, свободное место и права на запись.
-echo Для повтора откройте windows\setup.bat.
+echo Для повтора откройте MAIN\run_setup.bat.
 goto stop
 
 :failed
-echo Настройка не завершена. Исправьте причину, указанную выше, и повторите windows\setup.bat.
+echo Настройка не завершена. Исправьте причину, указанную выше, и повторите MAIN\run_setup.bat.
 :stop
 pause
 exit /b 1

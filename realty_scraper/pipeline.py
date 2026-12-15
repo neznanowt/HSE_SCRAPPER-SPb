@@ -106,13 +106,13 @@ class Runner:
         if self.grouped and self.cfg.browser.mode == "launch":
             profile = profile.with_name(f"{profile.name}-{self.platform}")
         session = BrowserSession(self.cfg.browser, self.cfg.pacing, profile, self.deadline)
-        if self.platform != PLATFORM or (self.grouped and self.mode in ("daily", "search")):
+        if self.platform != PLATFORM or (self.grouped and self.mode in ("daily", "search", "items_new")):
             session.standard_launch = True
         session.cancel_event = self.cancel_event
         self.session = session.__enter__()
         if self.platform == PLATFORM:
             self.crawler = AvitoCrawler(self.cfg, self.session, self.con, self.run_id, self.deadline,
-                                        stop_on_block=self.grouped and self.mode in ("daily", "search"))
+                                        stop_on_block=self.grouped and self.mode in ("daily", "search", "items_new"))
 
     def avito_search(self, **options):
         # Attach counters before navigation so a blocked request cannot hide earlier progress.
@@ -241,6 +241,14 @@ def run_search_all(cfg, platforms):
     return _run_parallel(cfg, platforms, "search_all", _platform_search)
 
 
+def run_items_all(cfg, platforms):
+    return _run_parallel(cfg, platforms, "items_all", _platform_items)
+
+
+def run_photos_all(cfg, platforms):
+    return _run_parallel(cfg, platforms, "photos_all", _platform_photos)
+
+
 def _search(run, *, standalone_scan=False):
     run.search_complete = False
     if run.platform == PLATFORM:
@@ -353,7 +361,7 @@ def _run_parallel(cfg, platforms, log_name, worker, *, start=None, **options):
                 if not platforms:
                     return {}
             browser = cfg.browser
-            need_browser = any(stages.get(p) != "photos" for p in platforms)
+            need_browser = log_name != "photos_all" and any(stages.get(p) != "photos" for p in platforms)
             if (need_browser and browser.mode == "connect" and browser.auto_start_chrome
                     and not chrome_is_listening(browser.cdp_url)):
                 try:
@@ -364,7 +372,7 @@ def _run_parallel(cfg, platforms, log_name, worker, *, start=None, **options):
                     raise
             statuses = {}
             cancel_event = Event()
-            if log_name in ("daily_all", "search_all"):
+            if log_name in ("daily_all", "search_all", "items_all", "photos_all"):
                 options["cancel_event"] = cancel_event
             with ThreadPoolExecutor(max_workers=len(platforms), thread_name_prefix="collector") as pool:
                 jobs = {}
@@ -434,7 +442,13 @@ def run_search(cfg: Config, max_cards: int | None, sliced: bool, *, resume: bool
 
 
 def run_items(cfg: Config, mode: str, limit: int | None, *, platform: str = PLATFORM):
-    with Runner(cfg, f"items_{mode}", platform=platform, need_browser=False) as r:
+    return _platform_items(cfg, platform, mode=mode, limit=limit)
+
+
+def _platform_items(cfg, platform, *, mode="new", limit=None, grouped=False, cancel_event=None):
+    # A grouped stage shares the run lock and leaves full-collection checkpoints untouched.
+    with Runner(cfg, f"items_{mode}", platform=platform, need_browser=False,
+                grouped=grouped, cancel_event=cancel_event) as r:
         if mode == "new" and not db.select_items(r.con, platform, mode, 1, now_msk()):
             r.stats["items"] = {"selected": 0}
             log.info("%s — нет новых карточек. Для сбора списка объявлений выберите пункт 3.", SITES[platform])
@@ -444,13 +458,19 @@ def run_items(cfg: Config, mode: str, limit: int | None, *, platform: str = PLAT
 
 
 def run_photos(cfg: Config, limit: int | None, listing_ids=None, *, platform: str = PLATFORM):
-    with Runner(cfg, "photos", need_browser=False, platform=platform) as r:
+    return _platform_photos(cfg, platform, limit=limit, listing_ids=listing_ids)
+
+
+def _platform_photos(cfg, platform, *, limit=None, listing_ids=None, grouped=False, cancel_event=None):
+    with Runner(cfg, "photos", need_browser=False, platform=platform,
+                grouped=grouped, cancel_event=cancel_event) as r:
         stats = r.stats["photos"] = {}
         from .photos import download_pending
         download_pending(r.con, cfg, platform, r.run_id, limit=limit, listing_ids=listing_ids,
-                         stop_on_block=True, stats=stats, **_photo_options(platform))
+                         stop_on_block=True, cancel_event=cancel_event, stats=stats,
+                         **_photo_options(platform))
         if not stats.get("pending"):
-            log.info("%s — файлов в очереди нет. Проверьте разбор карточек и число попыток в пункте 11.",
+            log.info("%s — файлов в очереди нет. Проверьте разбор карточек и число попыток в пункте 13.",
                      SITES[platform])
         if _partial(stats) or (not limit and db.photos_pending(r.con, platform, 1, cfg.photos.max_attempts, listing_ids)):
             r.status = "partial"

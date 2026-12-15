@@ -1,0 +1,21 @@
+# Interior-condition models — verified environment (Python 3.12.10, Windows, CUDA)
+#
+# Install from the repository root:
+#   py -m venv .venv
+#   .venv\Scripts\activate
+#   python -m pip install --upgrade pip
+#   python -m pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu134
+#
+# The torch/torchvision pins below are the +cu134 builds verified on this machine
+# (RTX 4070 SUPER, torch 2.15.0+cu134, Dec 12 2026). On a machine without that CUDA
+# toolkit, replace the two +cu134 pins with the plain versions you get from
+# https://pytorch.org/get-started/locally/ — the code is CPU-capable, just slower.
+#
+# Everything the pipeline imports: torch, torchvision, pandas, numpy, pillow, openpyxl.
+# transformers and scikit-learn are NOT used (the model comes from torchvision).
+torch==2.15.0+cu134
+torchvision==0.29.2+cu134
+pandas==3.1.2
+numpy==2.5.4
+pillow==13.0.0
+openpyxl==3.1.5

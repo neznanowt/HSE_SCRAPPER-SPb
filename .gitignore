@@ -1,5 +1,7 @@
 # Local installation and private state
 .venv/
+.venv-vision/
+.venv-econometrics/
 .env
 .env.*
 config.yaml
@@ -27,12 +29,27 @@ backup/
 *.jpg
 *.jpeg
 *.png
+!/econometrics/hedonic_regression.png
 *.webp
 *.avif
 *.csv
 *.xlsx
 *.zip
 *.html.gz
+
+# Model weights, training inputs and generated reports
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+/vision_eval/checkpoints/
+/vision_eval/marked_images/
+/vision_eval/marking/
+/vision_eval/new_photo/
+/vision_eval/runs/
+*.xls
+*.parquet
 
 # Python and editor caches
 __pycache__/

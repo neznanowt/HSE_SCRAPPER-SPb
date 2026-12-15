@@ -85,7 +85,7 @@ def _render(header, rows, agg, elapsed_s, fetch_item_s, errs, downloads) -> str:
         if not agg.get("unique_listings") and not errs:
             out.append("Пока нет объявлений. Для первого полного сбора выберите пункт 1.")
         else:
-            out.append("Нет разобранных карточек. Проверьте этап сбора и ошибки в пункте 11.")
+            out.append("Нет разобранных карточек. Проверьте этап сбора и ошибки в пункте 13.")
         out.extend(f"- Случаев — {e['c']}. {issue(e['kind'])}" for e in errs)
         return "\n".join(out)
 
